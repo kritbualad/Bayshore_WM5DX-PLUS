@@ -1,159 +1,1563 @@
 import { Application } from "express";
+import { Config } from "../config";
 import { Module } from "../module";
 import { prisma } from "..";
-import { User } from "@prisma/client";
+import { Car } from "@prisma/client";
+import fs from "fs/promises";
+import path from "path";
+import Long from "long";
 
 // Import Proto
 import * as wm from "../wmmt/wm5.proto";
+import * as wmsrv from "../wmmt/service.proto";
 
 // Import Util
+import * as scratch from "./util/scratch";
 import * as common from "./util/common";
+
+// A few legacy terminal messages are not present in the current generated wm5 schema.
+const legacyProto: any = wm.wm5.protobuf;
 
 
 export default class TerminalModule extends Module {
     register(app: Application): void {
 
-        // Load terminal information - called when player uses the terminal
-        // Request uses userId (not carId) in WMMT5
-        app.post('/method/load_terminal_information', async (req, res) => {
-            try {
-                let body = wm.wm5.protobuf.LoadTerminalInformationRequest.decode(req.body);
+        // Load upon enter terminal
+			app.post('/method/load_terminal_information', async (req, res) => {
 
-                // Look up user to check maxi gold receivable status
-                let user = await prisma.user.findFirst({
-                    where: { id: body.userId }
+            // Get the request body for the load terminal information request
+            let body = wm.wm5.protobuf.LoadTerminalInformationRequest.decode(req.body);
+
+				// Items that have not yet been received by the car on the Terminal.
+				// Scratch-only items are handled by the scratch screen and must not be
+				// shown as ordinary prize tickets.
+				let userItems = await prisma.userItem.findMany({
+					where: {
+						userId: body.userId,
+						NOT: [
+							{ category: { in: [25, 26] } },
+							{
+								AND: [
+									{ category: 201 },
+									{ itemId: { in: scratch.scratchCars } }
+								]
+							}
+						]
+					}
+				});
+
+				// TODO: Add notices to config
+				let notice = (Config.getConfig().notices || []);
+			
+			// Create the notice window objects
+			let noticeWindows = notice.map(a => 0);
+
+            // Response data
+			let msg = {
+				error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+
+				noticeWindow: noticeWindows,
+				noticeWindowMessage: notice,
+
+
+					prizeReceivable: userItems.length > 0,
+				transferNotice: {
+					needToSeeTransferred: false,
+					needToRenameCar: false,
+					needToRenameTeam: false
+				},
+					announceFeature: false,
+					maxiGoldReceivable: false,
+					freeScratched: true,
+					availableTickets: userItems
+			}
+
+            // Encode the response
+			let message = wm.wm5.protobuf.LoadTerminalInformationResponse.encode(msg);
+
+			// Send the response to the client
+            common.sendResponse(message, res);
+		})
+
+
+        // Recieve user items
+		app.post('/method/receive_user_items', async (req, res) => {
+			
+			// Get the request body
+			let body = wm.wm5.protobuf.ReceiveUserItemsRequest.decode(req.body);
+
+			// Loop over all of the item IDs 
+			for(let targetItem of body.targetItemIds)
+			{
+				// Get the item info for the target item
+				let item = await prisma.userItem.findFirst({
+					where: {
+						userItemId: targetItem
+					}
+				});
+
+				// Item is returned
+				if (item)
+				{
+					// Insert the item into the car items
+					await prisma.carItem.create({
+						data: {
+							carId: body.carId, 
+							category: item.category, 
+							itemId: item.itemId, 
+							amount: 1
+						}
+					});
+
+					// Delete the accepted item
+					await prisma.userItem.delete({
+						where: {
+							userItemId: targetItem
+						}
+					});
+				}
+				else // No item found
+				{
+					console.log("Warning: Item " + targetItem + " not found. Item not added.");
+				}
+			}
+
+		        // Response data
+				let msg = {
+					error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS
+				}
+
+		            // Encode the response
+				let message = wm.wm5.protobuf.ReceiveUserItemsResponse.encode(msg);
+			
+            // Send the response to the client
+            common.sendResponse(message, res);
+		})
+
+
+        // Load user bookmarks
+		app.post('/method/load_bookmarks', async (req, res) => {
+
+			// Get the save bookmark request
+			let body = legacyProto.LoadBookmarksRequest.decode(req.body);
+
+			// Check if the user has any existing bookmarks
+			let user = await prisma.user.findFirst({
+				where: {
+					id: Number(body.userId)
+				}
+			});
+
+			// Car bookmarks placeholder
+			let cars : Car[] = [];
+
+			// User is not null
+			if (user)
+			{
+				// Loop over the bookmarked cars
+				for (let carId of user.bookmarks)
+				{
+					// Get the car with the bookmarked car id
+					let car = await prisma.car.findFirst({
+						where: {
+							carId: carId
+						},
+						include:{
+							gtWing: true,
+							lastPlayedPlace: true
+						}
+					});
+
+					// If the car is not null
+					if (car)
+					{
+						// Add the car to the cars list
+						cars.push(car);
+					}
+				}
+			}
+
+
+            // Response data
+			let msg = {
+				error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+				cars: cars
+			}
+
+            // Encode the response
+			let message = legacyProto.LoadBookmarksResponse.encode(msg);
+
+			// Send the response to the client
+            common.sendResponse(message, res);
+		})
+
+
+		// Save user bookmarks
+		app.post('/method/save_bookmarks', async (req, res) => {
+
+			// Get the save bookmark request
+			let body = legacyProto.SaveBookmarksRequest.decode(req.body);
+
+			// Update existing bookmarks
+			await prisma.user.update({
+				where: {
+					id: body.userId
+				}, 
+				data: {
+					bookmarks: body.cars
+				}
+			})
+
+			// Generate the response to the terminal (success messsage)
+				let msg = {
+					error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS
+				};
+
+				// Encode the response
+				let message = legacyProto.SaveBookmarksResponse.encode(msg);
+
+			// Send the response to the client
+            common.sendResponse(message, res);
+		})
+
+		
+		// Car Summary Request (for bookmarks, also for search ghost by name)
+		app.get('/resource/car_summary', async (req, res) => {
+
+			// Get the query from the request
+			let query = req.query;
+			let cars;
+
+			// Check the query limit
+			let queryLimit = 10
+			if(query.limit)
+			{
+				queryLimit = Number(query.limit);
+			}
+
+			// Check the last played place id
+			if(query.last_played_place_id)
+			{
+				let queryLastPlayedPlaceId = 1;
+				let getLastPlayedPlaceId = await prisma.placeList.findFirst({
+					where:{
+						placeId: String(query.last_played_place_id)
+					}
+				})
+
+				if(getLastPlayedPlaceId)
+				{
+					queryLastPlayedPlaceId = getLastPlayedPlaceId.id;
+				}
+
+				cars = await prisma.car.findMany({
+					take: queryLimit, 
+					where: {
+						lastPlayedPlaceId: queryLastPlayedPlaceId
+					},
+					include:{
+						gtWing: true,
+						lastPlayedPlace: true
+					}
+				});
+			}
+			else
+			{
+				// Get all of the cars matching the query
+				cars = await prisma.car.findMany({
+					take: queryLimit, 
+					where: {
+						OR:[
+							{
+								name: {
+									startsWith: String(query.name)
+								}
+							},
+							{
+								name: {
+									endsWith: String(query.name)
+								}
+							}
+						]
+						
+					},
+					include:{
+						gtWing: true,
+						lastPlayedPlace: true
+					}
+				});
+			}
+			
+			let msg = {
+				hitCount: cars.length,
+				cars: cars
+			}
+
+			// Encode the response
+			let message = wm.wm5.protobuf.CarSummary.encode(msg);
+
+			// Send the response to the client
+            common.sendResponse(message, res);
+		})
+
+
+		// Save upon timeout / exit terminal
+		app.post('/method/save_terminal_result', async (req, res) => {
+
+			// Get the contents from the request
+			let body = wm.wm5.protobuf.SaveTerminalResultRequest.decode(req.body);
+
+			// user id is required field
+			let user = await prisma.user.findFirst({
+				where: { 
+					id: body.userId 
+				},
+			});
+
+			if(user)
+			{
+				// Update the completed tutorials
+				let storedTutorials = user.tutorials;
+				
+				body.confirmedTutorials.forEach((idx: number) => {
+					storedTutorials |= (1 << idx);
+				});
+				
+				await prisma.user.update({
+					where: {
+						id: body.userId
+					},
+					data: {
+						tutorials: storedTutorials
+					}
+				});
+
+				// If the car order was modified
+
+				// Update the car order in the table
+				if (body.carOrder.length > 0)
+				{
+					await prisma.user.update({
+						where: {
+							id: body.userId
+						},
+						data: {
+							carOrder: body.carOrder
+						}
+					});
+				}
+			}
+
+			let msg = {
+				// Success error code
+				error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+			}
+
+			// Encode the response
+			let message = wm.wm5.protobuf.SaveTerminalResultResponse.encode(msg);
+
+			// Send the response to the client
+            common.sendResponse(message, res);
+		})
+
+
+		// Check whether a team name can be used.
+		app.post('/method/check_team_name', async (req, res) => {
+			try {
+				const body = wmsrv.wm5.protobuf.CheckTeamNameRequest.decode(req.body);
+				const teamName = body.teamName.trim();
+				const duplicate = teamName.length > 0 && await prisma.car.findFirst({
+					where: { teamName: teamName }
+				});
+				const message = wmsrv.wm5.protobuf.CheckTeamNameResponse.encode({
+					error: teamName.length === 0 || duplicate
+						? wm.wm5.protobuf.ErrorCode.ERR_REQUEST
+						: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS
+				});
+				common.sendResponse(message, res);
+			} catch (error) {
+				console.error('[CHECK_TEAM_NAME] failed:', error);
+				const message = wmsrv.wm5.protobuf.CheckTeamNameResponse.encode({
+					error: wm.wm5.protobuf.ErrorCode.ERR_REQUEST
+				});
+				common.sendResponse(message, res);
+			}
+		})
+
+		// Create a team for the user's primary car.
+		app.post('/method/create_team', async (req, res) => {
+			try {
+				const body = wmsrv.wm5.protobuf.CreateTeamRequest.decode(req.body);
+				const teamName = body.teamName.trim();
+				const user = await prisma.user.findFirst({ where: { id: body.userId } });
+					const userCars = user ? await prisma.car.findMany({
+						where: { userId: body.userId },
+						include: { lastPlayedPlace: true },
+						orderBy: { lastPlayedAt: 'desc' }
+					}) : [];
+					const preferredCarId = user?.carOrder?.[0];
+					const car = userCars.find(item => item.carId === preferredCarId) || userCars[0];
+				const duplicate = teamName.length > 0 && await prisma.car.findFirst({
+					where: { teamName: teamName, NOT: { userId: body.userId } }
+				});
+
+				if (!user || !car || teamName.length === 0 || duplicate) {
+					const message = wmsrv.wm5.protobuf.CreateTeamResponse.encode({
+						error: wm.wm5.protobuf.ErrorCode.ERR_REQUEST,
+						teamCarId: 0
+					});
+					return common.sendResponse(message, res);
+				}
+
+					// The terminal can later ask for the user's other cars as team
+					// members. Persist the same team identity on every owned car so
+					// the client cannot fall back to an unnamed/DUMMY car record.
+					await prisma.car.updateMany({
+						where: { userId: body.userId },
+						data: { teamId: user.id, teamName, teamSticker: true }
+					});
+				const place = car.lastPlayedPlace || {
+					placeId: 'JPN', shopName: '', regionId: car.regionId, country: 'JPN'
+				};
+				const team = wm.wm5.protobuf.Team.create({
+					teamId: user.id,
+					name: teamName,
+					numOfMembers: 1,
+					numOfMemberCars: 1,
+					leaderUserId: user.id,
+					leaderCarName: car.name,
+					leaderRegionId: car.regionId,
+					stickerFont: car.teamStickerFont || 0,
+					fullfilled: false,
+					closed: false,
+					recruitmentSuspended: false,
+					createdAt: Math.floor(Date.now() / 1000),
+					homePlace: wm.wm5.protobuf.Place.create(place)
+				});
+				const message = wmsrv.wm5.protobuf.CreateTeamResponse.encode({
+					error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+					team,
+					teamCarId: car.carId
+				});
+				common.sendResponse(message, res);
+			} catch (error) {
+				console.error('[CREATE_TEAM] failed:', error);
+				const message = wmsrv.wm5.protobuf.CreateTeamResponse.encode({
+					error: wm.wm5.protobuf.ErrorCode.ERR_REQUEST,
+					teamCarId: 0
+				});
+				common.sendResponse(message, res);
+			}
+		})
+
+
+        // Update team settings stored on the owner's team cars.
+        app.post('/method/update_team', async (req, res) => {
+            try {
+                const body = wmsrv.wm5.protobuf.UpdateTeamRequest.decode(req.body);
+                const teamCars = await prisma.car.findMany({
+                    where: { userId: body.userId, teamId: { not: null } },
+                    select: { teamId: true, teamName: true }
                 });
-
-                // Check if user has unclaimed maxi gold from terminal
-                let maxiGoldReceivable = (user?.maxiGold ?? 0) > 0;
-
-                let msg = {
-                    error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
-                    maxiGoldReceivable: maxiGoldReceivable,
-                    prizeReceivable: false,
-                    noticeEntries: [],
-                    noticeMessage: [],
-                    noticeWindow: [],
-                    noticeWindowMessage: [],
-                    transferNotice: {
-                        needToSeeTransferred: false,
-                        needToRenameCar: false,
-                        needToRenameTeam: false,
-                    },
-                    announceFeature: false,
-                    freeScratched: user?.lastScratched === 0,
-                };
-
-                let message = wm.wm5.protobuf.LoadTerminalInformationResponse.encode(msg);
-                common.sendResponse(message, res);
-            } catch (e) {
-                console.error('load_terminal_information error:', e);
-                res.status(500).end();
-            }
-        });
-
-        // Save terminal result - called when player exits the terminal
-        app.post('/method/save_terminal_result', async (req, res) => {
-            try {
-                let body = wm.wm5.protobuf.SaveTerminalResultRequest.decode(req.body);
-
-                // Update car order if provided
-                if (body.carOrder && body.carOrder.length > 0) {
-                    await prisma.user.update({
-                        where: { id: body.userId },
-                        data: { carOrder: body.carOrder }
-                    });
+                if (teamCars.length === 0) {
+                    return common.sendResponse(wmsrv.wm5.protobuf.UpdateTeamResponse.encode({
+                        error: wm.wm5.protobuf.ErrorCode.ERR_REQUEST
+                    }), res);
                 }
-
-                let msg = {
-                    error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
-                };
-
-                let message = wm.wm5.protobuf.SaveTerminalResultResponse.encode(msg);
-                common.sendResponse(message, res);
-            } catch (e) {
-                console.error('save_terminal_result error:', e);
-                res.status(500).end();
-            }
-        });
-
-        // Load scratch information - called when player enters the scratch menu
-        app.post('/method/load_scratch_information', async (req, res) => {
-            try {
-                let body = wm.wm5.protobuf.LoadScratchInformationRequest.decode(req.body);
-
-                let user = await prisma.user.findFirst({
-                    where: { id: body.userId },
-                    include: {
-                        ScratchSheet: {
-                            include: {
-                                squares: true
-                            }
-                        },
-                        items: true
+                const teamId = teamCars[0].teamId;
+                const teamName = teamCars[0].teamName;
+                await prisma.car.updateMany({
+                    where: { userId: body.userId },
+                    data: {
+                        teamId,
+                        ...(teamName ? { teamName, teamSticker: true } : {}),
+                        ...(body.teamStickerFont !== undefined && body.teamStickerFont !== null
+                            ? { teamStickerFont: body.teamStickerFont } : {})
                     }
                 });
-
-                if (!user) {
-                    res.status(404).end();
-                    return;
-                }
-
-                let msg = {
-                    error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
-                    scratchSheets: user.ScratchSheet.map(sheet => ({
-                        squares: sheet.squares.map(square => ({
-                            category: square.category,
-                            itemId: square.itemId,
-                            earned: square.earned
-                        }))
-                    })),
-                    currentSheet: user.currentSheet,
-                    numOfScratched: user.lastScratched,
-                    ownedUserItems: user.items.map(item => ({
-                        category: item.category,
-                        itemId: item.itemId,
-                        type: item.type,
-                        earnedAt: item.earnedAt
-                    })),
-                    banacoinsRemain: 999999
-                };
-
-                let message = wm.wm5.protobuf.LoadScratchInformationResponse.encode(msg);
-                common.sendResponse(message, res);
-            } catch (e) {
-                console.error('load_scratch_information error:', e);
-                res.status(500).end();
+                console.log(`[TEAM] updated team=${teamId} user=${body.userId} font=${body.teamStickerFont ?? 'unchanged'} closed=${body.closed ?? 'unchanged'}`);
+                common.sendResponse(wmsrv.wm5.protobuf.UpdateTeamResponse.encode({
+                    error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS
+                }), res);
+            } catch (error) {
+                console.error('[UPDATE_TEAM] failed:', error);
+                common.sendResponse(wmsrv.wm5.protobuf.UpdateTeamResponse.encode({
+                    error: wm.wm5.protobuf.ErrorCode.ERR_REQUEST
+                }), res);
             }
+        })
+
+		// Leave the team and clear team fields from all cars owned by the user.
+			app.post('/method/leave_team', async (req, res) => {
+			try {
+				const body = wmsrv.wm5.protobuf.LeaveTeamRequest.decode(req.body);
+				await prisma.car.updateMany({
+					where: { userId: body.userId },
+					data: {
+						teamId: null,
+						teamName: null,
+						teamSticker: false,
+						teamStickerFont: null,
+						teamDecoration: null,
+						teamDecorationColor: null
+					}
+				});
+				const message = wmsrv.wm5.protobuf.LeaveTeamResponse.encode({
+					error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS
+				});
+				common.sendResponse(message, res);
+			} catch (error) {
+				console.error('[LEAVE_TEAM] failed:', error);
+				const message = wmsrv.wm5.protobuf.LeaveTeamResponse.encode({
+					error: wm.wm5.protobuf.ErrorCode.ERR_REQUEST
+				});
+				common.sendResponse(message, res);
+			}
+		})
+
+		// Search teams from the legacy Car team fields. Keep this route in the
+		// terminal module so it is always loaded with the rest of the terminal RPCs.
+		app.post('/method/search_team', async (req, res) => {
+			try {
+				const body = wmsrv.wm5.protobuf.SearchTeamRequest.decode(req.body);
+				const query = String(body.name || '');
+				const rows = await prisma.car.findMany({
+					where: { teamName: { startsWith: query } },
+					orderBy: { teamName: 'asc' }
+				});
+				const teamIds = Array.from(new Set(rows.map(car => car.teamId).filter((id): id is number => id != null)));
+				const teams: any[] = [];
+				for (const teamId of teamIds) {
+					const teamCars = await prisma.car.findMany({
+						where: { teamId },
+						include: { lastPlayedPlace: true },
+						orderBy: { carId: 'asc' }
+					});
+					const leader = teamCars.find(car => car.userId === teamId) || teamCars[0];
+					if (!leader) continue;
+					teams.push(wm.wm5.protobuf.Team.create({
+						teamId,
+						name: leader.teamName || '',
+						numOfMembers: new Set(teamCars.map(car => car.userId)).size,
+						numOfMemberCars: teamCars.length,
+						leaderUserId: teamId,
+						leaderCarName: leader.name,
+						leaderRegionId: leader.regionId,
+						stickerFont: leader.teamStickerFont || 0,
+						fullfilled: false,
+						closed: false,
+						recruitmentSuspended: false,
+						createdAt: leader.lastPlayedAt || Math.floor(Date.now() / 1000),
+						homePlace: wm.wm5.protobuf.Place.create(leader.lastPlayedPlace || {
+							placeId: 'JPN', shopName: '', regionId: leader.regionId, country: leader.country || 'JPN'
+						})
+					}));
+				}
+				const message = wmsrv.wm5.protobuf.SearchTeamResponse.encode({
+					error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+					teams,
+					nameMatchedTeam: teams.find(team => team.name === query)
+				});
+				common.sendResponse(message, res);
+			} catch (error) {
+				console.error('[SEARCH_TEAM] failed:', error);
+				common.sendResponse(wmsrv.wm5.protobuf.SearchTeamResponse.encode({
+					error: wm.wm5.protobuf.ErrorCode.ERR_REQUEST,
+					teams: []
+				}), res);
+			}
+		})
+
+		// Load persisted team members and their team cars.
+		app.post('/method/load_team_members', async (req, res) => {
+			try {
+				const body = wmsrv.wm5.protobuf.LoadTeamMembersRequest.decode(req.body);
+				const teamCars = await prisma.car.findMany({
+					where: { teamId: body.teamId },
+					include: {
+						setting: true,
+						state: true,
+						gtWing: true,
+						lastPlayedPlace: true,
+						ownedItems: true
+					},
+					orderBy: { carId: 'asc' }
+				});
+
+				if (teamCars.length === 0) {
+					const message = wmsrv.wm5.protobuf.LoadTeamMembersResponse.encode({
+						error: wm.wm5.protobuf.ErrorCode.ERR_REQUEST,
+						members: []
+					});
+					return common.sendResponse(message, res);
+				}
+
+				const leader = teamCars[0];
+				const place = leader.lastPlayedPlace || {
+					placeId: 'JPN', shopName: '', regionId: leader.regionId, country: 'JPN'
+				};
+				const team = wm.wm5.protobuf.Team.create({
+					teamId: body.teamId,
+					name: leader.teamName || '',
+					numOfMembers: new Set(teamCars.map(car => car.userId)).size,
+					numOfMemberCars: teamCars.length,
+					leaderUserId: leader.userId,
+					leaderCarName: leader.name,
+					leaderRegionId: leader.regionId,
+					stickerFont: leader.teamStickerFont || 0,
+					fullfilled: false,
+					closed: false,
+					recruitmentSuspended: false,
+					createdAt: Math.floor(Date.now() / 1000),
+					homePlace: wm.wm5.protobuf.Place.create(place)
+				});
+
+				const members = teamCars.map((car: any) => ({
+					userId: car.userId,
+					numOfOwnedCars: teamCars.filter(other => other.userId === car.userId).length,
+					car: {
+						...car,
+						trophyCount: car.rgWinCount,
+						stLoseBits: Long.fromString(String(car.stLoseBits || 0)),
+						ownedItems: car.ownedItems || []
+					}
+				}));
+				const message = wmsrv.wm5.protobuf.LoadTeamMembersResponse.encode({
+					error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+					team,
+					members
+				});
+				common.sendResponse(message, res);
+			} catch (error) {
+				console.error('[LOAD_TEAM_MEMBERS] failed:', error);
+				const message = wmsrv.wm5.protobuf.LoadTeamMembersResponse.encode({
+					error: wm.wm5.protobuf.ErrorCode.ERR_REQUEST,
+					members: []
+				});
+				common.sendResponse(message, res);
+			}
+		})
+
+		// Receive accumulated Maxi Gold from the user's income balance.
+		app.post('/method/receive_maxi_gold', async (req, res) => {
+			try {
+				const body = wmsrv.wm5.protobuf.ReceiveMaxiGoldRequest.decode(req.body);
+				const user = await prisma.user.findFirst({ where: { id: body.userId } });
+
+				if (!user) {
+					const message = wmsrv.wm5.protobuf.ReceiveMaxiGoldResponse.encode({
+						error: wm.wm5.protobuf.ErrorCode.ERR_REQUEST,
+						maxiGoldBefore: 0,
+						maxiGoldAfter: 0,
+						income: [],
+						ownedUserItems: []
+					});
+					return common.sendResponse(message, res);
+				}
+
+				const incomeAmount = Math.max(0, user.earnedMaxiGold || 0);
+				const maxiGoldBefore = user.maxiGold;
+				const maxiGoldAfter = maxiGoldBefore + incomeAmount;
+
+				if (incomeAmount > 0) {
+					await prisma.user.update({
+						where: { id: body.userId },
+						data: { maxiGold: maxiGoldAfter, earnedMaxiGold: 0 }
+					});
+				}
+
+				const income = incomeAmount > 0 ? [{
+					datetime: Math.floor(Date.now() / 1000),
+					isUtc: false,
+					incomeType: wm.wm5.protobuf.MaxiGoldIncomeType.INCOME_GHOST_BATTLE,
+					amount: incomeAmount
+				}] : [];
+
+				const message = wmsrv.wm5.protobuf.ReceiveMaxiGoldResponse.encode({
+					error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+					maxiGoldBefore,
+					maxiGoldAfter,
+					income,
+					ownedUserItems: []
+				});
+				common.sendResponse(message, res);
+			} catch (error) {
+				console.error('[RECEIVE_MAXI_GOLD] failed:', error);
+				const message = wmsrv.wm5.protobuf.ReceiveMaxiGoldResponse.encode({
+					error: wm.wm5.protobuf.ErrorCode.ERR_REQUEST,
+					maxiGoldBefore: 0,
+					maxiGoldAfter: 0,
+					income: [],
+					ownedUserItems: []
+				});
+				common.sendResponse(message, res);
+			}
+		})
+
+		// Terminal scratch
+		app.post('/method/load_scratch_information', async (req, res) => {
+
+			// Get the information from the request
+			let body = wm.wm5.protobuf.LoadScratchInformationRequest.decode(req.body);
+
+			// Get the current date/time (unix epoch)
+			let date = Math.floor(new Date().getTime() / 1000)
+
+			// Scratch sheet proto
+			let scratchSheetProto : wm.wm5.protobuf.ScratchSheet[] = [];
+
+			// Current scratch sheet (default: Sheet 1 (R2))
+			let currentSheet = 1;
+
+			// User has scratched already (default: True)
+			let scratched = 1;
+
+			// Get the scratch sheet configuration
+			let scratchEnabled = Config.getConfig().gameOptions.scratchEnabled;
+
+			// If the scratch game is enabled
+			if (scratchEnabled)
+			{
+				// Get all of the info for the user
+				let user = await prisma.user.findFirst({
+					where: {
+						id: body.userId
+					}
+				});
+
+					// User is defined
+					if (user)
+					{
+						// Update the currentSheet, scratched values
+						currentSheet = user.currentSheet;
+
+						// A new user may not have a sheet yet. Create the first one
+						// before returning terminal data; otherwise the subsequent
+						// save_scratch_sheet request has nothing to update.
+						const scratchSheetCount = await prisma.scratchSheet.count({
+							where: { userId: body.userId }
+						});
+						if (scratchSheetCount === 0) {
+							await scratch.generateScratchSheet(body.userId, currentSheet || 1);
+						}
+
+					// If unlimited scratches is set
+					if (scratchEnabled == 2)
+					{
+						// User can scratch again
+						scratched = 0;
+					}
+					else // Otherwise, daily scratches
+					{
+						// If a day has passed, allow the user to scratch again
+						scratched = scratch.dayPassed(
+							new Date(date*1000), // Todays date
+							new Date(user.lastScratched*1000) // Last Scratched date
+						);
+						}
+					}
+
+					// Read after initialisation so the response always contains the
+					// sheet that save_scratch_sheet is going to update.
+					scratchSheetProto = await scratch.getScratchSheetProto(body.userId);
+				}
+
+			// Owned user items list
+			let ownedUserItems : wm.wm5.protobuf.UserItem[] = [];
+
+			// Get the user items list
+			ownedUserItems = await scratch.getScratchItemList(body.userId, date);
+
+            // Response data
+			let msg = {
+				error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+				scratchSheets: scratchSheetProto,
+				currentSheet: currentSheet, 
+				numOfScratched: scratched, 
+				ownedUserItems: ownedUserItems
+			}
+
+            // Encode the response
+			let message = wm.wm5.protobuf.LoadScratchInformationResponse.encode(msg);
+			
+            // Send the response to the client
+            common.sendResponse(message, res);
+		});
+
+
+		// Change terminal scratch page
+		app.post('/method/turn_scratch_sheet', async (req, res) => {
+
+            // Get the request body for the turn scratch sheet request
+			let body = wm.wm5.protobuf.TurnScratchSheetRequest.decode(req.body);
+
+			// Update the active scratch sheet
+			await prisma.user.update({
+				where: {
+					id: body.userId
+				}, 
+				data: {
+					currentSheet: body.targetSheet
+				}
+			});
+
+            // Response data
+			let msg = {
+				error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+			}
+
+            // Encode the response
+			let message = wm.wm5.protobuf.TurnScratchSheetResponse.encode(msg);
+			
+            // Send the response to the client
+            common.sendResponse(message, res);
+		})
+
+
+		// Update scratch sheet
+		app.post('/method/save_scratch_sheet', async (req, res) => {
+
+			// Get the information from the request
+			let body = wm.wm5.protobuf.SaveScratchSheetRequest.decode(req.body);
+
+			// Get the current date/time (unix epoch)
+			let date = Math.floor(new Date().getTime() / 1000)
+
+			// Get all of the info for the user
+			let user = await prisma.user.findFirst({
+				where: {
+					id: body.userId
+				}
+			});
+
+			// Find the target by its persisted sheet number, not by array index.
+			// This remains correct if a sheet was created out of order.
+			const targetSheetNo = Math.max(1, Number(body.targetSheet) || 1);
+			let scratchSheet = await prisma.scratchSheet.findFirst({
+				where: { userId: body.userId, sheetNo: targetSheetNo },
+				include: {
+					squares: { orderBy: { id: 'asc' } }
+				}
+			});
+
+			// Be tolerant of clients that submit save immediately after loading.
+			if (!scratchSheet) {
+				await scratch.generateScratchSheet(body.userId, targetSheetNo);
+				scratchSheet = await prisma.scratchSheet.findFirst({
+					where: { userId: body.userId, sheetNo: targetSheetNo },
+					include: { squares: { orderBy: { id: 'asc' } } }
+				});
+			}
+			if (!scratchSheet) {
+				let message = wm.wm5.protobuf.SaveScratchSheetResponse.encode({
+					error: wm.wm5.protobuf.ErrorCode.ERR_REQUEST,
+					scratchSheets: await scratch.getScratchSheetProto(body.userId),
+					currentSheet: body.targetSheet,
+					numOfScratched: 1
+				});
+				return common.sendResponse(message, res);
+			}
+
+			// Get all of the squares for the scratch sheet
+			let scratchSquares = await prisma.scratchSquare.findMany({
+				where: {
+					sheetId: scratchSheet.id
+				}, 
+				orderBy: {
+					id: 'asc'
+				}
+			});
+
+			// Get the target scratch square
+			let scratchSquare = scratchSquares[Number(body.targetSquare)];
+			if (!scratchSquare) {
+				let message = wm.wm5.protobuf.SaveScratchSheetResponse.encode({
+					error: wm.wm5.protobuf.ErrorCode.ERR_REQUEST,
+					scratchSheets: await scratch.getScratchSheetProto(body.userId),
+					currentSheet: body.targetSheet,
+					numOfScratched: 1
+				});
+				return common.sendResponse(message, res);
+			}
+
+			// Get the item from the scratch square
+			let earnedItem = wm.wm5.protobuf.UserItem.create({
+				category: scratchSquare.category, 
+				itemId: scratchSquare.itemId, 
+				earnedAt: date
+			});
+
+			try // Attempt to update scratch sheet
+			{
+				// Add the item to the user's scratch items list
+				await prisma.userItem.create({
+					data: {
+						userId: body.userId,
+						category: scratchSquare.category, 
+						itemId: scratchSquare.itemId, 
+						type: 1,  // Scratch item
+						earnedAt: date
+					}
+				});
+
+				// Update the revealed scratch square
+				await prisma.scratchSquare.update({
+					where: {
+						id: scratchSquare.id
+					}, 
+					data: {
+						earned: true
+					}
+				});
+
+				// Update the last scratched timestamp
+				await prisma.user.update({
+					where: {
+						id: body.userId
+					}, 
+					data: {
+						lastScratched: date
+					}
+				}); 
+				
+				// If the box we uncovered is the car
+				if (scratchSquare.category == 201)
+				{
+					// Generate a new scratch sheet for the user
+					await scratch.generateScratchSheet(body.userId, body.targetSheet + 1)
+				}
+			} 
+			catch (error) // Failed to update scratch sheet
+			{
+				console.log("Failed to update scratch sheet! Reason:", error);	
+			}
+			
+			// Get the updated content for the scratch sheet
+
+			// Scratch sheet proto
+			let scratchSheetProto : wm.wm5.protobuf.ScratchSheet[] = []
+
+			// Get the updated scratch sheet proto
+			scratchSheetProto = await scratch.getScratchSheetProto(body.userId);
+
+            // Response data
+			let msg = {
+				error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+				scratchSheets : scratchSheetProto,
+				currentSheet: body.targetSheet, 
+				numOfScratched: 1, 
+				earnedItem: earnedItem
+			}
+
+            // Encode the response
+			let message = wm.wm5.protobuf.SaveScratchSheetResponse.encode(msg);
+
+			// Send the response to the client
+            common.sendResponse(message, res);
+		})
+
+		// Load Bingo Stats
+		app.post('/method/load_bingo_stats', async (req,res) => {
+
+			// Get the information from the request
+			let body = legacyProto.LoadBingoStatsRequest.decode(req.body);
+
+			// Get user received number of items
+			let getReceivedNumOfItems = await prisma.user.findFirst({
+				where: {
+					id: body.userId
+				},
+				select: {
+					receivedNumOfItems: true
+				}
+			});
+			let unreceivedItems:boolean = true;
+
+			if(getReceivedNumOfItems?.receivedNumOfItems === 3)
+			{
+				unreceivedItems = false;
+			}
+
+			let msg = {
+				error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+				acquiredBingoNumbers: [],
+				receivedNumOfItems: 0,
+				unreceivedItems: false
+			}
+
+			// Encode the response
+			let message = legacyProto.LoadBingoStatsResponse.encode(msg);
+
+			// Send the response to the client
+            common.sendResponse(message, res);
+		})
+
+		// Bingo Receivable Items
+		app.post('/method/bingo_receivable_items', async (req, res) => {
+
+			// Get Bingo Receivable Items Request
+			let body = legacyProto.BingoReceivableItemsRequest.decode(req.body);
+
+			let msg = {
+				error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+				ownedUserItems: []
+			}
+
+			// Encode the response
+			let message = legacyProto.BingoReceivableItemsResponse.encode(msg);
+
+			// Send the response to the client
+            common.sendResponse(message, res);
+		})
+
+		// Terminal OCM Ranking
+		app.post('/method/load_ghost_competition_ranking', async (req, res) => {
+
+			// Get the information from the request
+			let body = wm.wm5.protobuf.LoadGhostCompetitionRankingRequest.decode(req.body);
+
+			// Get current date
+            let date = Math.floor(new Date().getTime() / 1000);
+
+            // Get current active OCM Event
+            let ocmEventDate = await prisma.oCMEvent.findFirst({
+				where:{
+					competitionId: body.competitionId
+				}
+			});
+
+			// Declare GhostCompetitionSchedule
+            let compeSch; 
+			let msg: any;
+
+            if(ocmEventDate)
+			{
+                // Creating GhostCompetitionSchedule
+                compeSch = wm.wm5.protobuf.GhostCompetitionSchedule.create({ 
+
+                    // OCM Competition ID (1 = C1 (Round 16), 4 = Nagoya (Round 19), 8 = Hiroshima (Round 21))
+                    competitionId: ocmEventDate.competitionId,
+
+                    // OCM Qualifying Start Timestamp
+                    qualifyingPeriodStartAt: ocmEventDate.qualifyingPeriodStartAt, 
+
+                     // OCM Qualifying Close Timestamp
+                    qualifyingPeriodCloseAt: ocmEventDate.qualifyingPeriodCloseAt,
+
+                    // OCM Competition (Main Draw) Start Timestamp
+                    competitionStartAt: ocmEventDate.competitionStartAt, 
+
+                    // OCM Competition (Main Draw) Close Timestamp
+                    competitionCloseAt: ocmEventDate.competitionCloseAt, 
+
+                    // OCM Competition (Main Draw) End Timestamp
+                    competitionEndAt: ocmEventDate.competitionEndAt, 
+
+                    // idk what this is
+                    lengthOfPeriod: ocmEventDate.lengthOfPeriod, 
+
+                    // idk what this is
+                    lengthOfInterval: ocmEventDate.lengthOfInterval, 
+
+                    // Area for the event (GID_RUNAREA_*, 8 is GID_RUNAREA_NAGOYA)
+                    area: ocmEventDate.area, 
+
+                    // idk what this is
+                    minigamePatternId: ocmEventDate.minigamePatternId 
+                });
+            
+
+				// Get Participant
+				let numOfParticipants: number = 0;
+				let periodId: number = 0;
+				let ownRecords;
+				let topRecords: wm.wm5.protobuf.LoadGhostCompetitionRankingResponse.Entry[] = [];
+				let playedShopName = Config.getConfig().shopName;
+
+				// Current date is OCM main draw
+				if(ocmEventDate!.competitionStartAt < date && ocmEventDate!.competitionCloseAt > date)
+				{
+					console.log('Current OCM Day : Competition Day / Main Draw');
+
+					// Get Current OCM Period and All User's Record
+					let ocmParticipant = await prisma.oCMTally.findMany({
+						where:{
+							competitionId: ocmEventDate!.competitionId,
+						},
+						orderBy: [
+							{
+								result: 'desc'
+							},
+							{
+								periodId: 'desc'
+							}   
+						],
+					})
+
+					numOfParticipants = ocmParticipant.length;
+					periodId = 0;
+					let ranking = 0;
+
+					if(ocmParticipant)
+					{
+						periodId = ocmParticipant[0].periodId;
+						
+						for(let i=0; i<ocmParticipant.length; i++)
+						{
+							let cars = await prisma.car.findFirst({
+								where:{
+									carId: ocmParticipant[i].carId
+								},
+								include:{
+									gtWing: true,
+									lastPlayedPlace: true
+								}
+							});
+
+							let ocmGhostrecord = await prisma.oCMGhostBattleRecord.findFirst({
+								where:{
+									carId: ocmParticipant[0].carId,
+									competitionId: ocmEventDate!.competitionId,
+								}
+							});
+
+							if(ocmGhostrecord?.playedShopName !== null && ocmGhostrecord?.playedShopName !== undefined)
+							{
+								playedShopName = ocmGhostrecord.playedShopName;
+							}
+
+							if(ocmParticipant[i].carId === body.carId && ranking === 0)
+							{
+								// User car setting
+								ownRecords = wm.wm5.protobuf.LoadGhostCompetitionRankingResponse.Entry.create({
+									rank: i + 1,
+									result: ocmParticipant[i].result,
+									carId: ocmParticipant[i].carId,
+									name: cars!.name,
+									regionId: cars!.regionId,
+									model: cars!.model,
+									visualModel: cars!.visualModel,
+									defaultColor: cars!.defaultColor,
+									title: cars!.title,
+									level: cars!.level,
+									playedShopName: ocmGhostrecord!.playedShopName,
+										playedAt: ocmGhostrecord!.playedAt
+								});
+
+								ranking++;
+							}
+
+							// Generate OCM Top Records
+							topRecords.push(wm.wm5.protobuf.LoadGhostCompetitionRankingResponse.Entry.create({
+								rank: i + 1,
+								result: ocmParticipant[i].result,
+								carId: ocmParticipant[i].carId,
+								name: cars!.name,
+								regionId: cars!.regionId,
+								model: cars!.model,
+								visualModel: cars!.visualModel,
+								defaultColor: cars!.defaultColor,
+								title: cars!.title,
+								level: cars!.level,
+								playedShopName: ocmGhostrecord!.playedShopName,
+										playedAt: ocmGhostrecord!.playedAt
+							}));
+						}
+					}
+				}
+				// Current date is OCM qualifying day
+				else if(ocmEventDate!.qualifyingPeriodStartAt < date && ocmEventDate!.qualifyingPeriodCloseAt > date)
+				{ 
+					console.log('Current OCM Day : Qualifying Day');
+
+					let ocmParticipant = await prisma.oCMGhostBattleRecord.findMany({
+						where:{
+							competitionId: ocmEventDate!.competitionId
+						},
+						orderBy: {
+							result: 'desc'
+						}
+					})
+
+					numOfParticipants = ocmParticipant.length;
+					periodId = 0;
+					let ranking = 0;
+
+					if(ocmParticipant)
+					{
+						for(let i=0; i<ocmParticipant.length; i++)
+						{
+							let cars = await prisma.car.findFirst({
+								where:{
+									carId: ocmParticipant[i].carId
+								},
+								include:{
+									gtWing: true,
+									lastPlayedPlace: true
+								}
+							})
+
+							if(ocmParticipant[i].carId === body.carId && ranking === 0)
+							{
+								// User car setting
+								ownRecords = wm.wm5.protobuf.LoadGhostCompetitionRankingResponse.Entry.create({
+									rank: i + 1,
+									result: ocmParticipant[i].result,
+									carId: ocmParticipant[i].carId,
+									name: cars!.name,
+									regionId: cars!.regionId,
+									model: cars!.model,
+									visualModel: cars!.visualModel,
+									defaultColor: cars!.defaultColor,
+									title: cars!.title,
+									level: cars!.level,
+									playedShopName: ocmParticipant[i].playedShopName,
+										playedAt: ocmParticipant[i].playedAt
+								});
+
+								ranking++;
+							}
+
+							// Generate OCM Top Records
+							topRecords.push(wm.wm5.protobuf.LoadGhostCompetitionRankingResponse.Entry.create({
+								rank: i + 1,
+								result: ocmParticipant[i].result,
+								carId: ocmParticipant[i].carId,
+								name: cars!.name,
+								regionId: cars!.regionId,
+								model: cars!.model,
+								visualModel: cars!.visualModel,
+								defaultColor: cars!.defaultColor,
+								title: cars!.title,
+								level: cars!.level,
+								playedShopName: ocmParticipant[i].playedShopName,
+										playedAt: ocmParticipant[i].playedAt
+							}));
+						}
+					}
+				}
+				// OCM has ended
+				else
+				{
+					console.log('Current / Previous OCM Day : OCM has Ended');
+
+					let ocmParticipant = await prisma.oCMTally.findMany({
+						where:{
+							competitionId: ocmEventDate!.competitionId,
+							periodId: 999999999
+						},
+						orderBy: {
+							result: 'desc'
+						}
+					})
+
+					numOfParticipants = ocmParticipant.length;
+					periodId = 0;
+					let ranking = 0;
+
+					if(ocmParticipant)
+					{
+						for(let i=0; i<ocmParticipant.length; i++)
+						{
+							let cars = await prisma.car.findFirst({
+								where:{
+									carId: ocmParticipant[i].carId
+								},
+								include:{
+									gtWing: true,
+									lastPlayedPlace: true
+								}
+							});
+
+							let ocmGhostrecord = await prisma.oCMGhostBattleRecord.findFirst({
+								where:{
+									carId: ocmParticipant[0].carId,
+									competitionId: ocmEventDate!.competitionId,
+								}
+							});
+
+							if(ocmParticipant[i].carId === body.carId && ranking === 0)
+							{
+								// User car setting
+								ownRecords = wm.wm5.protobuf.LoadGhostCompetitionRankingResponse.Entry.create({
+									rank: i + 1,
+									result: ocmParticipant[i].result,
+									carId: ocmParticipant[i].carId,
+									name: cars!.name,
+									regionId: cars!.regionId,
+									model: cars!.model,
+									visualModel: cars!.visualModel,
+									defaultColor: cars!.defaultColor,
+									title: cars!.title,
+									level: cars!.level,
+									playedShopName: ocmGhostrecord!.playedShopName,
+										playedAt: ocmGhostrecord!.playedAt
+								});
+
+								ranking++;
+							}
+
+							// Generate OCM Top Records
+							topRecords.push(wm.wm5.protobuf.LoadGhostCompetitionRankingResponse.Entry.create({
+								rank: i + 1,
+								result: ocmParticipant[i].result,
+								carId: ocmParticipant[i].carId,
+								name: cars!.name,
+								regionId: cars!.regionId,
+								model: cars!.model,
+								visualModel: cars!.visualModel,
+								defaultColor: cars!.defaultColor,
+								title: cars!.title,
+								level: cars!.level,
+								playedShopName: ocmGhostrecord!.playedShopName,
+										playedAt: ocmGhostrecord!.playedAt
+							}));
+						}
+					}
+				}
+
+				// Response data
+				msg = {
+					error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+					periodId: periodId,
+					numOfParticipants: numOfParticipants,
+					competitionSchedule: compeSch, // OCM Event Available or not
+					ownRecord: ownRecords,
+					topRecords: topRecords
+				}
+			}
+			else
+			{
+				// Response data
+				msg = {
+					error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+					numOfParticipants: 0,
+				}
+			}
+
+            // Encode the response
+			let message = wm.wm5.protobuf.LoadGhostCompetitionRankingResponse.encode(msg);
+
+			// Send the response to the client
+            common.sendResponse(message, res);
+		})
+
+		
+		// Register Opponent Ghost
+		app.post('/method/register_opponent_ghost', async (req, res) => {
+		
+			// Get the information from the request
+			let body = wm.wm5.protobuf.RegisterOpponentGhostRequest.decode(req.body);
+			
+			let getHoFCarId = await prisma.oCMTop1Ghost.findFirst({
+				where:{
+					competitionId: body.specialGhostId,
+				},
+				orderBy: {
+					periodId: 'desc',
+				}
+			});
+
+			if(getHoFCarId)
+			{
+				let checkRegisteredGhost = await prisma.ghostRegisteredFromTerminal.findFirst({
+					where:{
+						carId: body.carId
+					}
+				});
+
+				if(!(checkRegisteredGhost))
+				{
+					await prisma.ghostRegisteredFromTerminal.create({
+						data:{
+							carId: body.carId,
+							competitionId: body.specialGhostId,
+							opponentCarId: getHoFCarId.carId,
+						}
+					});
+
+					console.log('Creating new Register Ghost Opponent entry')
+				}
+				else
+				{
+					await prisma.ghostRegisteredFromTerminal.update({
+						where:{
+							dbId: checkRegisteredGhost.dbId
+						},
+						data:{
+							carId: body.carId,
+							competitionId: body.specialGhostId,
+							opponentCarId: getHoFCarId.carId,
+						}
+					});
+
+					console.log('Updating Register Ghost Opponent entry')
+				}
+			}
+
+			// Response data
+			let msg = {
+				error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+			}
+
+			// Encode the response
+			let message = wm.wm5.protobuf.RegisterOpponentGhostResponse.encode(msg);
+
+			// Send the response to the client
+            common.sendResponse(message, res);
+		})
+
+
+		// Lock Stamp Target
+        app.post('/method/lock_stamp_target', async (req, res) => {
+
+            // car_id, target_cars[]
+            let body = wm.wm5.protobuf.LockStampTargetRequest.decode(req.body);           
+
+			// Unlock all of the stamp targets for the car
+			await prisma.carStampTarget.updateMany({
+				where: {
+					stampTargetCarId: body.carId,
+					recommended: true
+				}, 
+				data: {
+					locked: false
+				}
+			});
+
+			// Loop over all of the locked stamp targets
+			for(let targetCar of body.targetCars)
+			{
+				// Lock the stamp target for the given car
+				
+				// This should only occur once, however
+				// the relationship is not strictly 1:1
+				await prisma.carStampTarget.updateMany({
+					where: {
+						carId: targetCar, 
+						stampTargetCarId: body.carId,
+						recommended: true
+					}, 
+					data: {
+						locked: true
+					}
+				});
+			}
+
+			// Encode the response
+	            let message = wm.wm5.protobuf.LockStampTargetResponse.encode({
+                error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+            });
+
+            // Send the response to the client
+            common.sendResponse(message, res);
         });
 
-        // Save scratch sheet - called when player scratches a square
-                // Save scratch sheet - bypass (always return success)
-        app.post('/method/save_scratch_sheet', async (req, res) => {
-            try {
-                let body = wm.wm5.protobuf.SaveScratchSheetRequest.decode(req.body);
-                
-                // Just return success without doing anything to database
-                let msg = {
-                    error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
-                    scratchSheets: [], // Return empty or dummy data if needed
-                    currentSheet: 0,
-                    numOfScratched: 0,
-                    earnedItem: {
-                        category: 0,
-                        itemId: 0,
-                        earned: true
-                    },
-                    banacoinError: wm.wm5.protobuf.BanacoinErrorCode.BC_SUCCESS,
-                    banacoinsRemain: 999999
-                };
+		app.post('/method/save_screenshot', async (req, res) => {
+			try {
+				// The game sends the captured image as protobuf bytes. Store it on
+				// disk instead of silently discarding it.
+				const body = wm.wm5.protobuf.SaveScreenshotRequest.decode(req.body);
+				const image = Buffer.from(body.image || []);
+				if (image.length === 0 || image.length > 25 * 1024 * 1024) {
+					throw new Error(`invalid screenshot size: ${image.length}`);
+				}
 
-                let message = wm.wm5.protobuf.SaveScratchSheetResponse.encode(msg);
-                common.sendResponse(message, res);
-            } catch (e) {
-                console.error('save_scratch_sheet bypass error:', e);
-                res.status(500).end();
-            }
-        });
-    }
+				const imageType = Number(body.imageType);
+				const typeNames: Record<number, string> = {
+					[wm.wm5.protobuf.ScreenshotType.SS_GHOST_BATTLE]: "ghost_battle",
+					[wm.wm5.protobuf.ScreenshotType.SS_VERSUS_BATTLE]: "versus_battle",
+					[wm.wm5.protobuf.ScreenshotType.SS_TERMINAL]: "terminal",
+				};
+				const typeName = typeNames[imageType] || "unknown";
+				const extension = image[0] === 0x89 && image[1] === 0x50 && image[2] === 0x4e && image[3] === 0x47
+					? "png"
+					: image[0] === 0xff && image[1] === 0xd8 ? "jpg" : "bin";
+				const root = path.resolve(Config.getConfig().screenshotDirectory || "screenshots");
+				const directory = path.join(root, typeName);
+				await fs.mkdir(directory, { recursive: true });
+
+				const timestamp = Number(body.timestamp) > 0 ? Number(body.timestamp) : Math.floor(Date.now() / 1000);
+				const safeCarId = Number.isFinite(Number(body.carId)) ? Number(body.carId) : 0;
+				const unique = `${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+				const filename = `${timestamp}_car-${safeCarId}_${unique}.${extension}`;
+				const filePath = path.join(directory, filename);
+				await fs.writeFile(filePath, image);
+
+				// Screenshot quota is intentionally unlimited. Do not decrement the
+				// car value after saving; load_car normalizes old finite values.
+				if (safeCarId > 0) {
+					console.log(`[SCREENSHOT] unlimited capture accepted for car ${safeCarId}`);
+				}
+				console.log(`[SCREENSHOT] saved ${filePath} (${image.length} bytes)`);
+				const message = wm.wm5.protobuf.SaveScreenshotResponse.encode({
+					error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+				});
+				common.sendResponse(message, res);
+			} catch (error) {
+				console.error('[SCREENSHOT] failed to save:', error);
+				const message = wm.wm5.protobuf.SaveScreenshotResponse.encode({
+					error: wm.wm5.protobuf.ErrorCode.ERR_REQUEST,
+				});
+				common.sendResponse(message, res);
+			}
+		});
+
+		app.post('/method/load_unreceived_user_items', async (req, res) => {
+
+				// Get the information from the request
+				let body = legacyProto.LoadUnreceivedUserItemsRequest.decode(req.body);
+
+				let userItems = await prisma.userItem.findMany({
+					where: {
+						userId: body.userId,
+						NOT: [
+							{ category: { in: [25, 26] } },
+							{
+								AND: [
+									{ category: 201 },
+									{ itemId: { in: scratch.scratchCars } }
+								]
+							}
+						]
+					}
+				});
+
+				let ownedUserItems = userItems.map(item => wm.wm5.protobuf.UserItem.create({
+					category: item.category,
+					itemId: item.itemId,
+					userItemId: item.userItemId,
+					earnedAt: item.earnedAt
+				}));
+
+	            // Encode the response
+				let message = legacyProto.LoadUnreceivedUserItemsResponse.encode({
+					error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+					ownedUserItems: ownedUserItems
+				});
+
+				// Send the response to the client
+	            common.sendResponse(message, res);
+			});
+
+
+			app.post('/method/check_item_receivable_cars', async (req, res) => {
+
+			// Get the information from the request
+			let body = wm.wm5.protobuf.CheckItemReceivableCarsRequest.decode(req.body);
+
+				// Car tickets are consumed through receive_user_items. Returning an
+				// empty list keeps the Terminal handshake valid when no car is eligible.
+	            let msg = {
+					error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+					carIds: []
+				};
+
+	            // Encode the response
+				let message = wm.wm5.protobuf.CheckItemReceivableCarsResponse.encode(msg);
+
+				// Send the response to the client
+	            common.sendResponse(message, res);
+			});
+    }	
 }

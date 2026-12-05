@@ -7,6 +7,8 @@ import * as wm from "../wmmt/wm5.proto";
 
 // Import Util
 import * as common from "./util/common";
+import * as specialGhost from "./util/special_ghost";
+import { getGhostExpeditionEvent } from "./util/ghost_expedition_config";
 
 
 export default class StartupModule extends Module {
@@ -75,17 +77,16 @@ export default class StartupModule extends Module {
             }
 
             // --- VSORG (Ghost Expedition) Event Check ---
-            let ghostExpeditionDate = await prisma.ghostExpeditionEvent.findFirst({
-                where: {
-                    startAt: { lte: date },
-                    aftereventEndAt: { gte: date },
-                },
-            });
+            let ghostExpeditionDate = await getGhostExpeditionEvent(0, date);
 
             let expeditionSchedule: wm.wm5.protobuf.IGhostExpeditionSchedule | null = null;
 
-            if (ghostExpeditionDate) {
-                console.log("VSORG Expedition Event Available");
+            // The client uses this schedule to decide whether to enter the
+            // playable VSORG mode. Do not advertise an event that is already
+            // in its after-event window: that produces the misleading
+            // "Event Available" message while target loading has no event to play.
+            if (ghostExpeditionDate && ghostExpeditionDate.startAt <= date && ghostExpeditionDate.endAt >= date) {
+                console.log(`[VSORG] Expedition Event Available id=${ghostExpeditionDate.ghostExpeditionId} start=${ghostExpeditionDate.startAt} end=${ghostExpeditionDate.endAt} now=${date}`);
 
                 expeditionSchedule = wm.wm5.protobuf.GhostExpeditionSchedule.create({
                     ghostExpeditionId: ghostExpeditionDate.ghostExpeditionId,
@@ -94,7 +95,18 @@ export default class StartupModule extends Module {
                     aftereventEndAt: ghostExpeditionDate.aftereventEndAt,
                     opponentCountry: ghostExpeditionDate.opponentCountry,
                 });
+            } else if (ghostExpeditionDate) {
+                console.log(`[VSORG] Event is outside playable window id=${ghostExpeditionDate.ghostExpeditionId} start=${ghostExpeditionDate.startAt} end=${ghostExpeditionDate.endAt} aftereventEnd=${ghostExpeditionDate.aftereventEndAt} now=${date}`);
             }
+
+            const specialGhostDate = specialGhost.getSpecialGhostSchedule(date);
+            const specialGhostSchedule = specialGhostDate
+                ? wm.wm5.protobuf.SpecialGhostSchedule.create({
+                    startAt: specialGhostDate.startAt,
+                    endAt: specialGhostDate.endAt,
+                    announcementEndAt: specialGhostDate.announcementEndAt,
+                })
+                : null;
 
             // Response data
             let msg = {
@@ -120,6 +132,9 @@ export default class StartupModule extends Module {
 
                 // VSORG
                 expeditionSchedule: expeditionSchedule,
+
+                // Special Ghost Event
+                specialGhostSchedule: specialGhostSchedule,
 
                 // Banapassport / scratch
                 bnidServerAvailable: true,

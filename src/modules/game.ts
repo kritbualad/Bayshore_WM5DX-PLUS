@@ -12,6 +12,9 @@ import * as meter_reward from "./games/meter_reward";
 import * as story from "./games/story";
 import * as time_attack from "./games/time_attack";
 import * as versus from "./games/versus";
+import * as specialGhost from "./util/special_ghost";
+import * as ghostStamp from "./ghost/ghost_stamp";
+import { getGhostExpeditionEvent } from "./util/ghost_expedition_config";
 
 
 export default class GameModule extends Module {
@@ -39,12 +42,42 @@ export default class GameModule extends Module {
 			let updateNewTrail     = false;
 			let competitionModePlay = false;
 			let crownModePlay      = false;
+			let expeditionModePlay = false;
+			let specialGhostMode   = false;
 
 			// Ghost battle mode is active if rgResult is present
-			if (body.gameMode === wm.wm5.protobuf.GameMode.MODE_GHOST_BATTLE && body.rgResult)
-			{
-				ghostModePlay  = true;
-				updateNewTrail = true;
+				if (body.gameMode === wm.wm5.protobuf.GameMode.MODE_GHOST_BATTLE && body.rgResult)
+				{
+					ghostModePlay  = true;
+					updateNewTrail = true;
+
+					// A ghost battle sends a stamp to the challenged opponent and may
+						// complete a return-stamp shuttle. Keep this independent from the
+						// win/lose result, matching the official game behaviour.
+						try {
+							if (car && body.rgResult.rgStamp !== undefined && body.rgResult.rgStamp !== null) {
+								await prisma.car.update({
+									where: { carId: body.carId },
+									data: { rgStamp: body.rgResult.rgStamp }
+								});
+							}
+							await ghostStamp.sendStamp(body);
+						await ghostStamp.shuttleReturnStamp(body);
+					} catch (stampError) {
+						console.error('[STAMP] failed to send/return stamp:', stampError);
+					}
+
+					if (car && (body.rgResult.stampSheetCount !== undefined || body.rgResult.stampSheet !== undefined)) {
+						await prisma.car.update({
+							where: { carId: body.carId },
+							data: {
+								...(body.rgResult.stampSheetCount !== undefined && body.rgResult.stampSheetCount !== null
+									? { stampSheetCount: body.rgResult.stampSheetCount } : {}),
+								...(body.rgResult.stampSheet !== undefined && body.rgResult.stampSheet !== null
+									? { stampSheet: body.rgResult.stampSheet } : {})
+							}
+						});
+					}
 
 				let date = Math.floor(new Date().getTime() / 1000);
 
@@ -56,16 +89,149 @@ export default class GameModule extends Module {
 					}
 				});
 
-				if (ocmEvent) {
-					// OCM Battle mode - competition is active
+				// FIX #1: an OCM event being "active" on the calendar does NOT mean
+				// this particular race was an OCM race - the player could still be
+				// doing a normal or Crown ghost battle while an OCM event happens
+				// to be running. The old code used
+				// `if (ocmEvent) { competitionModePlay = true } else { ...crown check... }`,
+				// which meant the crown check was skipped entirely for the whole
+				// duration of any OCM event, silently turning every Crown battle
+				// into a "Normal Ghost Battle" while OCM was live.
+				//
+				// The real signal for "was this an OCM race" is the selection
+				// method the client sent (GHOST_COMPETITION), not just "is an OCM
+				// event active somewhere on the calendar". Fall back to the
+				// OCM-active check only if selectionMethod isn't available.
+				let selectionMethod = body.rgResult.selectionMethod;
+				if (selectionMethod === wm.wm5.protobuf.GhostSelectionMethod.GHOST_SPECIAL) {
+					const specialEvent = specialGhost.getSpecialGhostSchedule(date);
+					specialGhostMode = !!specialEvent?.active;
+					if (specialGhostMode && car && specialEvent && body.rgResult) {
+						const isWin = body.rgResult.result !== undefined && body.rgResult.result !== null && body.rgResult.result > 0;
+						if (isWin && specialEvent.rewardMaxiGold > 0) {
+							await prisma.user.update({
+								where: { id: car.userId },
+								data: { earnedMaxiGold: { increment: specialEvent.rewardMaxiGold } }
+							});
+							console.log(`[SPECIAL_GHOST] Car ${car.carId} won; queued ${specialEvent.rewardMaxiGold} Maxi Gold`);
+						}
+					}
+				} else if (selectionMethod === wm.wm5.protobuf.GhostSelectionMethod.GHOST_COMPETITION ||
+					(selectionMethod === undefined && ocmEvent)) {
+					// OCM Battle mode - this race was actually an OCM competition race
 					competitionModePlay = true;
+				} else if (selectionMethod === wm.wm5.protobuf.GhostSelectionMethod.GHOST_EXPEDITION) {
+					// VSORG (Ghost Expedition) battle. See ghost_expedition.ts for the
+					// info/targets/result endpoints - this is where the actual score
+					// increment happens, since save_game_result is the only request
+					// that carries the win/lose result for this race.
+					expeditionModePlay = true;
+
+						let activeExpedition = await getGhostExpeditionEvent(0, date);
+						// Battles are only scored during the live window, not during
+						// the after-event display period.
+						if (activeExpedition && (date < activeExpedition.startAt || date > activeExpedition.endAt)) {
+							activeExpedition = null;
+						}
+
+					if (activeExpedition && car) {
+						let rgResultValue = body.rgResult.result;
+						let isWin = (rgResultValue !== undefined && rgResultValue !== null && rgResultValue > 0);
+						console.log(`[VSORG] Expedition battle finished for car ${car.carId} (expedition ${activeExpedition.ghostExpeditionId}). rgResult.result=${rgResultValue} isWin=${isWin}`);
+
+						// Best-effort scoring, NOT verified against a live client
+						// capture (see ghost_expedition.ts header): +100 score per
+						// win, reset consecutiveLosses; +1 consecutiveLosses per
+						// loss, no score change. localScore mirrors the same delta
+						// as a running total for the current session.
+						const WIN_SCORE = 100;
+
+						try {
+							await prisma.ghostExpeditionParticipant.upsert({
+								where: {
+									ghostExpeditionId_carId: {
+										ghostExpeditionId: activeExpedition.ghostExpeditionId,
+										carId: car.carId,
+									}
+								},
+								update: isWin ? {
+									score:             { increment: WIN_SCORE },
+									localScore:        { increment: WIN_SCORE },
+									sugorokuPoint:     { increment: WIN_SCORE },
+									consecutiveLosses: 0,
+									updatedAt:         date,
+								} : {
+									consecutiveLosses: { increment: 1 },
+									updatedAt:         date,
+								},
+								create: isWin ? {
+									ghostExpeditionId: activeExpedition.ghostExpeditionId,
+									carId:             car.carId,
+									score:             WIN_SCORE,
+									localScore:        WIN_SCORE,
+									sugorokuPoint:     WIN_SCORE,
+									consecutiveLosses: 0,
+									updatedAt:         date,
+								} : {
+									ghostExpeditionId: activeExpedition.ghostExpeditionId,
+									carId:             car.carId,
+									consecutiveLosses: 1,
+									updatedAt:         date,
+								},
+							});
+							// Keep the legacy VS ORG score row in sync and resolve a
+							// Wanted target when the client sends its opponent car id.
+							const opponentCarId = body.rgResult.opponentCarId;
+							const wanted = isWin && opponentCarId
+								? await prisma.ghostExpeditionWantedCar.findFirst({
+									where: { ghostExpeditionId: activeExpedition.ghostExpeditionId, carId: opponentCarId },
+								})
+								: null;
+							const wantedBonus = wanted?.bonus || 0;
+							await prisma.ghostExpedition.upsert({
+								where: { ghostExpeditionId_carId: { ghostExpeditionId: activeExpedition.ghostExpeditionId, carId: car.carId } },
+								update: {
+									score: { increment: isWin ? WIN_SCORE + wantedBonus : 0 },
+									earnedScore: { increment: isWin ? WIN_SCORE + wantedBonus : 0 },
+									sugorokuPoint: { increment: isWin ? WIN_SCORE + wantedBonus : 0 },
+								},
+								create: {
+									ghostExpeditionId: activeExpedition.ghostExpeditionId,
+									carId: car.carId,
+									score: isWin ? WIN_SCORE + wantedBonus : 0,
+									earnedScore: isWin ? WIN_SCORE + wantedBonus : 0,
+									sugorokuPoint: isWin ? WIN_SCORE + wantedBonus : 0,
+								},
+							});
+							if (wanted) {
+								await prisma.ghostExpeditionWantedCar.delete({ where: { dbId: wanted.dbId } });
+							}
+						} catch (e) {
+							console.log('[VSORG] Failed to update expedition participant score:', e);
+						}
 					} else {
-						// Check if this is a crown battle (opponent car holds a crown in the current area)
-						let opponentCarId = body.rgResult.opponentCarId;
-						let currentArea = body.rgResult.area;
-						if (opponentCarId && currentArea !== undefined) {
+						console.log('[VSORG] Got a GHOST_EXPEDITION result but no expedition is currently active - score not recorded.');
+					}
+				} else {
+					// Check if this is a crown battle (opponent car holds a crown in the current area)
+					let opponentCarId = body.rgResult.opponentCarId;
+					let currentArea = body.rgResult.area;
+
+					// FIX #2: `opponentCarId` is `0` for the area's "Default Boss"
+					// (no player currently holds the crown there yet) in theory, but
+					// live testing showed the real client actually sends a
+					// synthetic boss carId in the 900-999 range instead. `0` is also
+					// falsy in JS, so `if (opponentCarId && ...)` used to skip the
+					// crown check entirely for that case too.
+					let isDefaultBoss = (opponentCarId === 0);
+					let isDummyBoss   = (opponentCarId !== undefined && opponentCarId !== null && opponentCarId >= 900 && opponentCarId <= 999);
+
+					if (currentArea !== undefined && currentArea !== null) {
+						if (isDefaultBoss || isDummyBoss) {
+							crownModePlay = true;
+						} else if (opponentCarId !== undefined && opponentCarId !== null) {
 							let crownEntry = await prisma.carCrown.findFirst({
-								where: { 
+								where: {
 									carId: opponentCarId,
 									area: currentArea
 								}
@@ -75,6 +241,56 @@ export default class GameModule extends Module {
 							}
 						}
 					}
+
+					// FIX #3: crown ownership must only ever transfer to the winner
+					// of a Crown Battle, never on a loss, and never for a Normal
+					// Ghost Battle. This used to happen unconditionally inside
+					// saveCrownGhostTrail() (called later, from register_ghost_trail)
+					// any time a battle was classified as a Crown Battle - win OR
+					// lose - which is why the crown always ended up on whoever just
+					// played it. The transfer now happens here, gated on the actual
+					// win/lose result.
+					if (crownModePlay && currentArea !== undefined && currentArea !== null) {
+						// NOTE: `result` on GhostBattleResult is the win/lose code
+						// sent by the client for THIS race. Positive/`1` is used
+						// elsewhere in this codebase to represent a win from the
+						// active player's perspective. If your client build reports
+						// a different convention, check the value logged below
+						// against a known win and a known loss and adjust the
+						// comparison.
+						let rgResultValue = body.rgResult.result;
+						console.log(`[CROWN_SYSTEM] Crown battle finished. rgResult.result=${rgResultValue} (verify this matches a WIN before trusting the transfer below)`);
+
+						let isWin = (rgResultValue !== undefined && rgResultValue !== null && rgResultValue > 0);
+
+						if (isWin && car) {
+							try {
+								await prisma.carCrown.upsert({
+									where: { area: currentArea },
+									update: {
+										carId: car.carId,
+										tunePower: car.tunePower,
+										tuneHandling: car.tuneHandling,
+										playedAt: Math.floor(Date.now() / 1000),
+									},
+									create: {
+										carId: car.carId,
+										area: currentArea,
+										tunePower: car.tunePower,
+										tuneHandling: car.tuneHandling,
+										playedAt: Math.floor(Date.now() / 1000),
+									}
+								});
+
+								console.log(`[CROWN_SYSTEM] Car ${car.carId} won the crown for area ${currentArea}`);
+							} catch (e) {
+								console.log('[CROWN_SYSTEM] Failed to transfer crown:', e);
+							}
+						} else {
+							console.log(`[CROWN_SYSTEM] Crown battle lost (or result unknown) - crown NOT transferred for area ${currentArea}`);
+						}
+					}
+				}
 			}
 
 			// Switch on the gamemode
@@ -133,6 +349,16 @@ export default class GameModule extends Module {
 						}
 					});
 				}
+			}
+
+			// FIX: same "Discarded Card" persistence fix as update_car - this
+			// request also carries an up-to-date hp600Count from the client and
+			// it was never being saved.
+			if (car && body.hp600Count !== undefined && body.hp600Count !== null) {
+				await prisma.user.update({
+					where: { id: car.userId },
+					data: { hp600Count: body.hp600Count }
+				});
 			}
 			
 			// Check region id is 0
@@ -301,7 +527,7 @@ export default class GameModule extends Module {
 
 			// Normal Ghost Battle mode game mode is completed
 			if(ghostModePlay === true && competitionModePlay === false &&
-				updateNewTrail === true && crownModePlay === false)
+				updateNewTrail === true && crownModePlay === false && expeditionModePlay === false)
 			{
 				console.log('Normal Ghost Battle Session Found');
 
@@ -336,6 +562,20 @@ export default class GameModule extends Module {
 
 					// Set session for saving ghost trail OCM Ghost Battle Mode
 					ghostSessionId: Math.floor(Math.random() * 100) + 101 
+				}
+			}
+			// VSORG (Ghost Expedition) battle is completed. Score/participant
+			// tracking already happened above; the driving trail from this race
+			// is saved through the same path as a Normal Ghost Battle (session
+			// 1-50) since there's no dedicated expedition trail table.
+			else if(ghostModePlay === true && expeditionModePlay === true &&
+					updateNewTrail === true)
+			{
+				console.log('Ghost Expedition (VSORG) Battle Session Found');
+
+				msg = {
+					error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+					ghostSessionId: Math.floor(Math.random() * 50) + 1
 				}
 			}
 			// Story mode or TA mode is completed or Losing to Crown Battle

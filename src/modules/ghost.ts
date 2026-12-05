@@ -12,7 +12,9 @@ import * as common from "./util/common";
 import * as ghost_save_trail from "./ghost/ghost_save_trail";
 import * as ghost_trail from "./ghost/ghost_util/ghost_trail";
 import * as ghost_area from "./ghost/ghost_util/ghost_area";
+import * as ghostFunctions from "./ghost/functions";
 import { serverState } from "./util/state";
+import * as specialGhost from "./util/special_ghost";
 
 export default class GhostModule extends Module {
     register(app: Application): void {
@@ -82,6 +84,26 @@ export default class GhostModule extends Module {
         app.post('/method/search_cars_by_level', async (req, res) => {
             const body = (wm.wm5.protobuf as any).SearchCarsByLevelRequest.decode(req.body);
             console.log(`[GHOST_SYSTEM] method/search_cars_by_level: Level ${body.ghostLevel}`);
+			const special = specialGhost.isSpecialGhostSelection(body.selectionMethod);
+			const specialSchedule = specialGhost.getSpecialGhostSchedule();
+			if (special) {
+				if (!specialSchedule || !specialSchedule.active) {
+					return common.sendResponse((wm.wm5.protobuf as any).SearchCarsByLevelResponse.encode({
+						error: wm.wm5.protobuf.ErrorCode.ERR_REQUEST,
+						ramp: 0, path: 0, ghosts: [], selectionMethod: wm.wm5.protobuf.GhostSelectionMethod.GHOST_SPECIAL
+					}), res);
+				}
+				const where: any = { CarCrown: { none: {} } };
+				if (specialSchedule.carIds.length > 0) where.carId = { in: specialSchedule.carIds };
+				const cars = await prisma.car.findMany({ where, include: { gtWing: true, lastPlayedPlace: true }, take: 10 });
+				const area = specialSchedule.area || Number(body.area) || 0;
+				const ghostAreas = await ghost_area.GhostArea(area);
+				const ghosts = cars.map(car => wm.wm5.protobuf.GhostCar.create({ car, area, ramp: ghostAreas.rampVal, type: wm.wm5.protobuf.GhostType.GHOST_DEFAULT }));
+				return common.sendResponse((wm.wm5.protobuf as any).SearchCarsByLevelResponse.encode({
+					error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS, ramp: ghostAreas.rampVal, path: ghostAreas.pathVal,
+					ghosts, selectionMethod: wm.wm5.protobuf.GhostSelectionMethod.GHOST_SPECIAL
+				}), res);
+			}
             
             const cars = await prisma.car.findMany({
                 where: {
@@ -114,6 +136,25 @@ export default class GhostModule extends Module {
         app.post('/method/search_cars', async (req, res) => {
             const body = (wm.wm5.protobuf as any).SearchCarsRequest.decode(req.body);
             console.log(`[GHOST_SYSTEM] method/search_cars: Area ${body.area}`);
+			const special = specialGhost.isSpecialGhostSelection(body.selectionMethod);
+			const specialSchedule = specialGhost.getSpecialGhostSchedule();
+			if (special) {
+				if (!specialSchedule || !specialSchedule.active) {
+					return common.sendResponse((wm.wm5.protobuf as any).SearchCarsResponse.encode({
+						error: wm.wm5.protobuf.ErrorCode.ERR_REQUEST, ramp: 0, path: 0, ghosts: [], selectionMethod: wm.wm5.protobuf.GhostSelectionMethod.GHOST_SPECIAL
+					}), res);
+				}
+				const where: any = { CarCrown: { none: {} } };
+				if (specialSchedule.carIds.length > 0) where.carId = { in: specialSchedule.carIds };
+				const cars = await prisma.car.findMany({ where, include: { gtWing: true, lastPlayedPlace: true }, take: 10 });
+				const area = specialSchedule.area || Number(body.area) || 0;
+				const ghostAreas = await ghost_area.GhostArea(area);
+				const ghosts = cars.map(car => wm.wm5.protobuf.GhostCar.create({ car, area, ramp: ghostAreas.rampVal, type: wm.wm5.protobuf.GhostType.GHOST_DEFAULT }));
+				return common.sendResponse((wm.wm5.protobuf as any).SearchCarsResponse.encode({
+					error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS, ramp: ghostAreas.rampVal, path: ghostAreas.pathVal,
+					ghosts, selectionMethod: wm.wm5.protobuf.GhostSelectionMethod.GHOST_SPECIAL
+				}), res);
+			}
             
             const cars = await prisma.car.findMany({
                 where: { CarCrown: { none: {} } },
@@ -169,16 +210,25 @@ export default class GhostModule extends Module {
             const body = wm.wm5.protobuf.RegisterGhostTrailRequest.decode(req.body);
             const actualSessionId = Long.isLong(body.ghostSessionId) ? common.getBigIntFromLong(body.ghostSessionId) : 0;
             
+            // FIX: This used to decide Crown vs Normal based on whether certain
+            // trend-binary fields were present on the request, which does not
+            // reliably correlate with which mode was actually played (this is
+            // what caused Crown battles to sometimes be saved as Normal ghosts
+            // and vice versa). /method/save_game_result already deterministically
+            // encodes the mode in the ghostSessionId range it hands back to the
+            // client (1-50 Normal, 51-100 Crown, 101-200 OCM) - use that instead,
+            // consistently, for every branch.
             if (actualSessionId > 100 && actualSessionId < 201) {
+                // OCM Ghost Battle
                 await ghost_save_trail.saveOCMGhostTrail(body);
+            } else if (actualSessionId > 50 && actualSessionId < 101) {
+                // Crown Ghost Battle - trail only. Crown ownership transfer is
+                // handled separately in game.ts's save_game_result, gated on win/lose.
+                await ghost_save_trail.saveCrownGhostTrail(body);
             } else {
-                const bodyAny = body as any;
-                if (!(bodyAny.trendBinaryByArea) && !(bodyAny.trendBinaryByCar) && !(bodyAny.trendBinaryByUser)) {
-                    await ghost_save_trail.saveCrownGhostTrail(body);
-                } else {
-                    await ghost_save_trail.saveNormalGhostTrail(body);
-                    await ghost_save_trail.savePathAndTuning(body);
-                }
+                // Normal Ghost Battle
+                await ghost_save_trail.saveNormalGhostTrail(body);
+                await ghost_save_trail.savePathAndTuning(body);
             }
             common.sendResponse(wm.wm5.protobuf.RegisterGhostTrailResponse.encode({ error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS }), res);
         });
@@ -187,21 +237,86 @@ export default class GhostModule extends Module {
         app.post('/method/load_ghost_battle_info', async (req, res) => {
             let body = wm.wm5.protobuf.LoadGhostBattleInfoRequest.decode(req.body);
             let car = await prisma.car.findFirst({ where: { carId: body.carId } });
+            let opponentHistory: any[] = [];
+            let challengerData: { challengers: any[]; arrayCarId: number[] } = { challengers: [], arrayCarId: [] };
+            let stampTarget: any[] = [];
+            try {
+                opponentHistory = (await ghostFunctions.getOpponentHistory(body.carId)).opponentHistory;
+            } catch (stampLoadError) {
+                console.error('[GHOST] invalid opponent history was ignored:', stampLoadError);
+            }
+            try {
+                challengerData = await ghostFunctions.getChallengers(body.carId);
+            } catch (challengerLoadError) {
+                console.error('[GHOST] invalid challenger records were ignored:', challengerLoadError);
+            }
+            try {
+                // Load incoming stamps independently. A broken history row
+                // must never hide valid Stamp Targets.
+                stampTarget = (await ghostFunctions.getStampTarget(body.carId, [])).stampTarget;
+            } catch (stampLoadError) {
+                console.error('[STAMP] invalid stamp targets were ignored:', stampLoadError);
+            }
+            const specialSchedule = specialGhost.getSpecialGhostSchedule();
+            let specialGhostCar: any = null;
+            if (specialSchedule?.active) {
+                specialGhostCar = specialSchedule.carIds.length > 0
+                    ? await prisma.car.findFirst({
+                        where: { carId: { in: specialSchedule.carIds } },
+                        include: { gtWing: true, lastPlayedPlace: true }
+                    })
+                    : await prisma.car.findFirst({
+                        where: { carId: { not: body.carId } },
+                        include: { gtWing: true, lastPlayedPlace: true },
+                        orderBy: { carId: 'asc' }
+                    });
+            }
             
-            // Simplified for stability
             let msg = {
                 error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+                challengers: challengerData.challengers,
+                stampTargetCars: stampTarget,
+                history: opponentHistory,
                 stampSheetCount: car?.stampSheetCount || 0,
                 stampSheet: car?.stampSheet || null,
-                promotedToBuddy: false
+                stampReturnStats: car?.stampSheet || [],
+                promotedToBuddy: false,
+                specialGhost: specialGhostCar ? wm.wm5.protobuf.GhostCar.create({
+                    car: specialGhostCar,
+                    area: specialSchedule?.area || 0,
+                    ramp: 0,
+                    nonhuman: true,
+                    characterEffect: specialGhostCar.rgCharacterEffect || 0,
+                    type: wm.wm5.protobuf.GhostType.GHOST_DEFAULT
+                }) : null
             };
             common.sendResponse(wm.wm5.protobuf.LoadGhostBattleInfoResponse.encode(msg), res);
         });
 
         // --- LOAD STAMP TARGET ---
         app.post('/method/load_stamp_target', async (req, res) => {
-            let msg = { error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS, cars: [], challengers: [] };
-            common.sendResponse(wm.wm5.protobuf.LoadStampTargetResponse.encode(msg), res);
+            try {
+                const body = wm.wm5.protobuf.LoadStampTargetRequest.decode(req.body);
+                // This endpoint only needs incoming Stamp Targets. Loading
+                // challenger history here was unnecessary and could leave the
+                // client waiting when an old history row was malformed.
+                const stampTarget = (await ghostFunctions.getStampTarget(body.carId, [])).stampTarget;
+                const msg = {
+                    error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+                    cars: stampTarget,
+                    challengers: []
+                };
+                return common.sendResponse(wm.wm5.protobuf.LoadStampTargetResponse.encode(msg), res);
+            } catch (stampLoadError) {
+                console.error('[STAMP] failed to load target records:', stampLoadError);
+                // Always complete the request. An empty valid protobuf is
+                // safer than leaving the terminal at "Now Connecting".
+                return common.sendResponse(wm.wm5.protobuf.LoadStampTargetResponse.encode({
+                    error: wm.wm5.protobuf.ErrorCode.ERR_SUCCESS,
+                    cars: [],
+                    challengers: []
+                }), res);
+            }
         });
     }
 }

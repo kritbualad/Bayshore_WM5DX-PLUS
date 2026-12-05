@@ -2,6 +2,7 @@ import { Application } from "express";
 import { Module } from "../module";
 import { Config } from "../config";
 import { prisma } from "..";
+import Long from "long";
 
 // Import Proto
 import * as wm from "../wmmt/wm5.proto";
@@ -72,6 +73,78 @@ export default class ResourceModule extends Module {
             let msg = { error: wmsrv.wm5.protobuf.ErrorCode.ERR_SUCCESS, ghosts: null };
             let message = wmsrv.wm5.protobuf.GhostList.encode(msg);
             common.sendResponse(message, res);
+		})
+
+		// Car Summary
+		//
+		// The game sends last_played_place_id as a public place/country string
+		// (for example, JPN or JPN0123), while Car.lastPlayedPlaceId stores the
+		// internal PlaceList.id. Filter through the relation instead of
+		// converting the value to a hard-coded database id. This makes every
+		// configured placeId and country work, not only JPN.
+		app.get('/resource/car_summary', async (req, res) => {
+			try {
+				const queryValue = (value: unknown): string | undefined => {
+					if (Array.isArray(value)) return typeof value[0] === 'string' ? value[0] : undefined;
+					return typeof value === 'string' ? value : undefined;
+				};
+
+				const numberQuery = (value: unknown): number | undefined => {
+					const parsed = Number(queryValue(value));
+					return Number.isFinite(parsed) ? parsed : undefined;
+				};
+
+				const lastPlayedPlaceId = queryValue(
+					req.query.last_played_place_id ?? req.query.lastPlayedPlaceId
+				);
+				const regionId = numberQuery(req.query.region_id ?? req.query.regionId);
+				const ghostLevel = numberQuery(req.query.ghost_level ?? req.query.ghostLevel);
+				const manufacturer = numberQuery(req.query.manufacturer);
+				const model = numberQuery(req.query.model);
+				const name = queryValue(req.query.name);
+				const searchCode = queryValue(req.query.search_code ?? req.query.searchCode);
+
+				const where: any = {};
+				if (regionId !== undefined) where.regionId = regionId;
+				if (ghostLevel !== undefined) where.ghostLevel = ghostLevel;
+				if (manufacturer !== undefined) where.manufacturer = manufacturer;
+				if (model !== undefined) where.model = model;
+				if (name !== undefined) where.name = name;
+				if (searchCode !== undefined) where.searchCode = searchCode;
+				if (lastPlayedPlaceId !== undefined) {
+					where.lastPlayedPlace = {
+						OR: [
+							{ placeId: lastPlayedPlaceId },
+							{ country: lastPlayedPlaceId }
+						]
+					};
+				}
+
+				const cars = await prisma.car.findMany({
+					where,
+					include: {
+						gtWing: true,
+						lastPlayedPlace: true
+					}
+				});
+
+				// Prisma returns BigInt for stLoseBits, whereas protobufjs expects
+				// a number/string/Long-compatible value for int64 fields.
+				const responseCars = cars.map((car) => ({
+					...car,
+					stLoseBits: Long.fromString(car.stLoseBits.toString())
+				}));
+
+				console.log(`car_summary: ${responseCars.length} car(s), last_played_place_id=${lastPlayedPlaceId ?? '*'}`);
+				const message = wmsrv.wm5.protobuf.CarSummary.encode({
+					hitCount: responseCars.length,
+					cars: responseCars
+				});
+				common.sendResponse(message, res);
+			} catch (e) {
+				console.error('car_summary failed:', e);
+				res.sendStatus(500);
+			}
 		})
 
         // Car Summary Count

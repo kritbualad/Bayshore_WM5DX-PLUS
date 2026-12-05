@@ -13,6 +13,24 @@ export interface ConfigFile
     unix?: UnixOptions;
     notices?: string[];
     sentryDsn?: string;
+    screenshotDirectory?: string;
+    specialGhost?: {
+        enabled?: boolean;
+        startAt: number | string;
+        endAt: number | string;
+        announcementEndAt?: number | string;
+        carIds?: number[];
+        rewardMaxiGold?: number;
+        area?: number;
+    };
+    ghostExpedition?: {
+        enabled?: boolean;
+        ghostExpeditionId?: number;
+        startAt?: number | string;
+        endAt?: number | string;
+        aftereventEndAt?: number | string;
+        opponentCountry?: string;
+    };
 }
 
 export interface UnixOptions 
@@ -78,8 +96,35 @@ export interface GameOptions
     grantStampTonewCar?: number;
     grantBGMTonewCar?: number;
 
+    // Native WMMT 5DX+ category names. These are preferred over the
+    // historical grant* aliases above.
+    grantWheelToNewCar?: number;
+    grantAeroToNewCar?: number;
+    grantStickerToNewCar?: number;
+    grantSpecialStickerToNewCar?: number;
+    grantMiniStickerToNewCar?: number;
+    grantAuraMotifToNewCar?: number;
+    grantNamePlateToNewCar?: number;
+    grantNameFrameToNewCar?: number;
+    grantNumberToNewCar?: number;
+    grantCharEffectToNewCar?: number;
+    grantMotionEffectToNewCar?: number;
+    grantBgmTrackToNewCar?: number;
+    grantSideStickerToNewCar?: number;
+    grantRoofStickerToNewCar?: number;
+    grantTeamDecorationToNewCar?: number;
+    grantRivalMarkerToNewCar?: number;
+    grantStampToNewCar?: number;
+    grantTerminalBackgroundToNewCar?: number;
+
     // List of CarItem rewards to grant when a new car is registered.
     createCarRewards?: Array<{ category: number; itemId: number; amount: number }>;
+
+    // If set to 1, grant all configured Dress-up Parts to every newly
+    // registered car. The limits object uses CarItem category IDs as keys.
+    unlockAllDressUpParts?: number;
+    dressUpItemLimits?: { [category: string]: number };
+    dressUpItemIds?: { [category: string]: number[] };
 }
 
 export class Config 

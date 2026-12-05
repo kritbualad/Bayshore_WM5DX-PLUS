@@ -63,9 +63,16 @@ export default class CrownModule extends Module {
             const carId = Number(body.carId);
             const area = Number(body.area);
             
-            // 1. Check if it's a Crown (Car 0, Dummy ID, or in DB for THIS area)
+            // FIX: the real game client does NOT send carId 0 for the area's
+            // "Default Boss" - confirmed from a live log (area 9 / Osaka sends
+            // carId 910). The client derives a synthetic boss carId per area in
+            // the 900-999 range internally, not the literal 0 our crown_list
+            // was advertising. The previous "isDummyBoss = carId > 900000000"
+            // check was off by six orders of magnitude (900 vs 900000000) and
+            // could never match anything real, which is why every empty-crown
+            // area was always misdetected as a Normal Ghost battle.
             const isDefaultBoss = (carId === 0);
-            const isDummyBoss = (carId > 900000000);
+            const isDummyBoss = (carId >= 900 && carId <= 999);
             const crownInDb = await prisma.carCrown.findFirst({
                 where: { carId: carId, area: area }
             });

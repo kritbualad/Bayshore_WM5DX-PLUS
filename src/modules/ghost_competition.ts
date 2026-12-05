@@ -290,32 +290,57 @@ export default class GhostCompetitionModule extends Module {
                     orderBy: { result: 'desc' },
                 });
 
-                let checkGhostTrail = await prisma.oCMTop1GhostTrail.findFirst({
-                    where: {
-                        carId:         ocmTallyRecord!.carId,
-                        competitionId: ocmEventDate.competitionId,
-                        periodId:      period_id,
-                        area:          areaVal,
-                        ramp:          rampVal,
-                        path:          pathVal,
-                    },
-                    orderBy: { playedAt: 'desc' },
-                });
-
-                if (checkGhostTrail) {
-                    cars = await prisma.car.findFirst({
-                        where:   { carId: checkGhostTrail.carId },
-                        include: { gtWing: true, lastPlayedPlace: true },
+                // FIX: ocmTallyRecord can legitimately be null (e.g. this period
+                // hasn't been tallied yet, or the client asked for a period_id
+                // that doesn't exist). The old code did `ocmTallyRecord!.carId`
+                // here, which threw an unhandled TypeError and crashed the whole
+                // /resource/ghost_competition_target request whenever that
+                // happened - this is very likely why OCM appeared to "not work"
+                // (the game gets no response / an error and gets stuck).
+                if (ocmTallyRecord) {
+                    let checkGhostTrail = await prisma.oCMTop1GhostTrail.findFirst({
+                        where: {
+                            carId:         ocmTallyRecord.carId,
+                            competitionId: ocmEventDate.competitionId,
+                            periodId:      period_id,
+                            area:          areaVal,
+                            ramp:          rampVal,
+                            path:          pathVal,
+                        },
+                        orderBy: { playedAt: 'desc' },
                     });
 
-                    if (cars && ocmTallyRecord) {
-                        cars.tunePower     = ocmTallyRecord.tunePower ?? cars.tunePower;
-                        cars.tuneHandling  = ocmTallyRecord.tuneHandling ?? cars.tuneHandling;
-                        cars.lastPlayedAt  = checkGhostTrail.playedAt;
+                    // Fallback: relax the area/ramp/path filter if nothing matched
+                    // exactly, so we still have something to show instead of
+                    // leaving `cars` null.
+                    if (!checkGhostTrail) {
+                        checkGhostTrail = await prisma.oCMTop1GhostTrail.findFirst({
+                            where: {
+                                carId:         ocmTallyRecord.carId,
+                                competitionId: ocmEventDate.competitionId,
+                                periodId:      period_id,
+                            },
+                            orderBy: { playedAt: 'desc' },
+                        });
                     }
 
-                    ghostTrailId = checkGhostTrail.dbId;
-                    ghostTypes   = wm.wm5.protobuf.GhostType.GHOST_NORMAL;
+                    if (checkGhostTrail) {
+                        cars = await prisma.car.findFirst({
+                            where:   { carId: checkGhostTrail.carId },
+                            include: { gtWing: true, lastPlayedPlace: true },
+                        });
+
+                        if (cars) {
+                            cars.tunePower     = ocmTallyRecord.tunePower ?? cars.tunePower;
+                            cars.tuneHandling  = ocmTallyRecord.tuneHandling ?? cars.tuneHandling;
+                            cars.lastPlayedAt  = checkGhostTrail.playedAt;
+                        }
+
+                        ghostTrailId = checkGhostTrail.dbId;
+                        ghostTypes   = wm.wm5.protobuf.GhostType.GHOST_NORMAL;
+                    }
+                } else {
+                    console.log(`[OCM] No Top1Ghost tally found yet for competition ${competition_id} period ${period_id} - main draw target not ready`);
                 }
             }
             // --- Qualifying day - use default S660 ghost ---
@@ -457,9 +482,29 @@ export default class GhostCompetitionModule extends Module {
                 }
             }
 
+            // A stale OCM trail can point to a deleted car.  Never pass null
+            // into GhostCar.encode: protobuf expects a complete Car message
+            // and otherwise throws while the request is being encoded.
+            if (!cars) {
+                console.warn('OCM: final ghost has no matching car; using fallback ghost car');
+                cars = wm.wm5.protobuf.Car.create({
+                    carId: 999999999,
+                    name: 'OCM Ghost',
+                    regionId: areaVal || 1,
+                    manufacturer: 12,
+                    model: 105,
+                    visualModel: 130,
+                    defaultColor: 0,
+                    title: 'OCM Ghost',
+                    level: 1,
+                    country: 'JPN',
+                    lastPlayedAt: date,
+                } as any);
+            }
+
             // Build ghost car
             let ghostCars = wm.wm5.protobuf.GhostCar.create({
-                car:      cars!,
+                car:      cars,
                 area:     areaVal,
                 ramp:     rampVal,
                 nonhuman: false,

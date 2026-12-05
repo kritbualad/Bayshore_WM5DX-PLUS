@@ -61,19 +61,56 @@ export async function getOpponentHistory(carId: number)
 
 
 // Get Stamp Target
-export async function getStampTarget(carId: number, arrayCarId: number[])
+export async function getStampTarget(carId: number, _arrayCarId: number[] = [])
 {
-    // Get all of the friend cars for the carId provided
+    // carId is the sender; stampTargetCarId is the recipient.
+    // Query incoming recommended stamps directly because a new stamp may not
+    // have a challenger-history row yet.
     let getStampTargets = await prisma.carStampTarget.findMany({
         where: {
             stampTargetCarId: carId,
             recommended: true,
-            carId: { in: arrayCarId },
         },
         orderBy:{
             locked: 'desc'
         },
+        take: 50,
     });
+
+    // Repair older/incomplete data: sendStamp creates a CarChallenger row
+    // before the target row. If the second write was interrupted, reconstruct
+    // the pending incoming target from the challenger record.
+    const existingTargets = await prisma.carStampTarget.findMany({
+        where: { stampTargetCarId: carId },
+        select: { stampTargetCarId: true, carId: true }
+    });
+    const incomingChallengers = await prisma.carChallenger.findMany({
+        where: { carId },
+        select: { challengerCarId: true }
+    });
+    for (const incoming of incomingChallengers) {
+        const alreadyTracked = existingTargets.some((target) => target.carId === incoming.challengerCarId);
+        if (!alreadyTracked) {
+            await prisma.carStampTarget.create({
+                data: {
+                    carId: incoming.challengerCarId,
+                    stampTargetCarId: carId,
+                    returnCount: 0,
+                    locked: false,
+                    recommended: true
+                }
+            });
+        }
+    }
+
+    if (incomingChallengers.some((incoming) =>
+        !getStampTargets.some((target) => target.carId === incoming.challengerCarId))) {
+        getStampTargets = await prisma.carStampTarget.findMany({
+            where: { stampTargetCarId: carId, recommended: true },
+            orderBy: { locked: 'desc' },
+            take: 50,
+        });
+    }
     let stampTarget: wmproto.wm5.protobuf.StampTargetCar[] = [];
 
     if(getStampTargets.length > 0)
@@ -90,15 +127,18 @@ export async function getStampTarget(carId: number, arrayCarId: number[])
                 }
             });
 
+            // Ignore stale Stamp rows when the sender car no longer exists.
+            if (!carTarget) continue;
+
             // Error handling if regionId is below 1 or above 47
-            if(carTarget!.regionId < 1 || carTarget!.regionId > 47)
+            if(carTarget.regionId < 1 || carTarget.regionId > 47)
             {
-                carTarget!.regionId = Math.floor(Math.random() * 10) + 10;
+                carTarget.regionId = Math.floor(Math.random() * 10) + 10;
             }
 
             stampTarget.push(
                 wmproto.wm5.protobuf.StampTargetCar.create({
-                    car: carTarget!,
+                    car: carTarget,
                     returnCount: getStampTargets[i].returnCount, 
                     locked: getStampTargets[i].locked, 
                     recommended: getStampTargets[i].recommended

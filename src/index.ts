@@ -18,6 +18,18 @@ import * as common from './modules/util/common';
 import * as dotenv from "dotenv";
 dotenv.config({path: __dirname + '/.env'});
 
+// FIX: this codebase uses plain `async (req, res) => {...}` route handlers
+// everywhere without a wrapper - Express 4 does not catch rejected promises
+// from those on its own, so any unhandled error inside ANY async route
+// handler becomes an "unhandledRejection", which (on modern Node) terminates
+// the whole process by default. A single bad/stale request from one player
+// should never be able to take the whole server down for everyone else.
+// Individual handlers should still be fixed with their own try/catch where
+// practical (see users.ts for examples), but this is a last-resort safety net.
+process.on('unhandledRejection', (reason) => {
+    console.error('[UNHANDLED_REJECTION] A request failed without being caught - the server is staying up, but this should still be fixed at the source:', reason);
+});
+
 globalAgent.options.keepAlive = true;
 
 // @ts-ignore
@@ -36,7 +48,12 @@ const muchaApp = express();
 const allnetApp = express();
 
 app.use(bodyParser.raw({
-    type: '*/*'
+    type: '*/*',
+    // update_car can contain the complete car state and owned-item list.
+    // The body-parser default is about 100 KB and rejects valid protobuf
+    // requests before they reach the route. Keep this below the screenshot
+    // handler's own 25 MB image limit while leaving protocol headroom.
+    limit: '50mb'
 }));
 
 let useSentry = !!Config.getConfig().sentryDsn;

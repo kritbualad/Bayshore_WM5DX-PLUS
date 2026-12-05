@@ -231,30 +231,18 @@ export async function saveCrownGhostTrail(body: wm.wm5.protobuf.RegisterGhostTra
             });
         }
 
-        // Update crown randomized ramp and path to the correct value
-        console.log('Updating crown\'s area records to the correct value')
-        await prisma.carCrown.upsert({
-            where: {
-                area: ghostResult.area!
-            },
-            update: {
-                carId: ghostResult.car.carId!,
-                ramp: ghostResult.ramp!,
-                path: 0 /* path not in IGhostCar */!,
-                playedAt: ghostResult.car.lastPlayedAt!,
-                tunePower: ghostResult.car.tunePower!,
-                tuneHandling: ghostResult.car.tuneHandling!
-            },
-            create: {
-                carId: ghostResult.car.carId!,
-                area: ghostResult.area!,
-                ramp: ghostResult.ramp!,
-                path: 0 /* path not in IGhostCar */!,
-                playedAt: ghostResult.car.lastPlayedAt!,
-                tunePower: ghostResult.car.tunePower!,
-                tuneHandling: ghostResult.car.tuneHandling!
-            }
-        });
+        // NOTE: This function used to also do `prisma.carCrown.upsert(...)` here,
+        // unconditionally making whoever just played a Crown Battle the new crown
+        // holder - regardless of whether they won or lost. That is why the crown
+        // always ended up with the most recent player either way.
+        //
+        // register_ghost_trail (and this function) only ever receives the
+        // player's own trail data, with no win/lose information attached - it's
+        // called after every ghost battle just to save your driving trail. Crown
+        // *ownership* transfer is a completely separate concern and now happens
+        // in game.ts's /method/save_game_result handler, which does have the
+        // actual win/lose result and only transfers the crown on a confirmed win.
+        // Do not re-add a carCrown upsert here.
     }
 }
 

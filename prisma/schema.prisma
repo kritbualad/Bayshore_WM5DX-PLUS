@@ -31,6 +31,7 @@ model User {
 
     earnedMaxiGold      Int                 @default(0)
     maxiGold            Int                 @default(0)
+    receivedNumOfItems  Int                 @default(0)
 }
 
 model ScratchSheet {
@@ -86,6 +87,7 @@ model Car {
 
     sticker             Int                 @default(0)
     stickerColor        Int                 @default(0)
+    windowStickerString String              @default("")
     sideSticker         Int                 @default(0)
     sideStickerColor    Int                 @default(0)
     roofSticker         Int                 @default(0)
@@ -161,9 +163,10 @@ model Car {
     rgPlayCount           Int               @default(0)
     rgWinCount            Int               @default(0)
     maxiCoin              Int               @default(0)
-    rgBlock               Int               @default(0)
-    rgProgress            Int[]
-    rgClearCount          Int               @default(0)
+	    rgBlock               Int               @default(0)
+	    rgProgress            Int[]
+	    rgRegions             Int[]              @default([])
+	    rgClearCount          Int               @default(0)
     rgConsecutiveLosses   Int               @default(0)
     rgPastClearRegions    Int               @default(0)
     rgCharacterEffect     Int               @default(0)
@@ -210,6 +213,9 @@ model Car {
     GhostBattleRecord     GhostBattleRecord[]
     GhostTrail            GhostTrail[]
     CarPathandTuning      CarPathandTuning[]
+	    GhostExpeditionParticipant GhostExpeditionParticipant[]
+	    GhostExpedition            GhostExpedition[]
+	    GhostExpeditionWantedCar   GhostExpeditionWantedCar[]
 }
 
 model CarGTWing {
@@ -432,6 +438,17 @@ model OCMGhostBattleRecord {
     result              Int         @default(0)
     ocmMainDraw         Boolean     @default(false)
     shopName            String      @default("")
+    playedShopName      String      @default("")
+    playedAt            Int         @default(0)
+}
+
+model GhostRegisteredFromTerminal {
+    dbId            Int @id @default(autoincrement())
+    carId           Int
+    competitionId   Int
+    opponentCarId   Int
+
+    @@index([carId])
 }
 
 model OCMGhostTrail {
@@ -488,4 +505,63 @@ model GhostExpeditionEvent {
     endAt               Int
     aftereventEndAt     Int
     opponentCountry     String      @default("JPN")
+
+    participants        GhostExpeditionParticipant[]
+}
+
+// Per-car progress within one Ghost Expedition (VSORG) event.
+// One row per (ghostExpeditionId, carId) pair.
+model GhostExpeditionParticipant {
+    dbId                    Int                     @id @default(autoincrement())
+
+    ghostExpeditionEvent    GhostExpeditionEvent    @relation(fields: [ghostExpeditionId], references: [ghostExpeditionId])
+    ghostExpeditionId       Int
+
+    car                     Car                     @relation(fields: [carId], references: [carId])
+    carId                   Int
+
+    // Cumulative "board game" point total for this expedition (sugoroku = Japanese board game)
+    sugorokuPoint           Int                     @default(0)
+    // Overall score for this expedition
+    score                   Int                     @default(0)
+    // Score earned in the current/most recent local session
+    localScore              Int                     @default(0)
+    // Consecutive losses, used by the client to gate certain expedition mechanics
+    consecutiveLosses       Int                     @default(0)
+    // Points earned from being "rescued" by another player after being defeated
+    rescuedSugorokuPoint    Int                     @default(0)
+
+    updatedAt               Int                     @default(0)
+
+    @@unique([ghostExpeditionId, carId])
+}
+
+// Legacy VS ORG per-car score record. Kept alongside the newer participant
+// table so old clients and the 5DX+ client can share the same event data.
+model GhostExpedition {
+    dbId              Int @id @default(autoincrement())
+    car               Car @relation(fields: [carId], references: [carId])
+    carId             Int
+    ghostExpeditionId Int
+    sugorokuPoint     Int @default(0)
+    earnedScore       Int @default(0)
+    score             Int @default(0)
+
+    @@unique([ghostExpeditionId, carId])
+}
+
+// Wanted/hostage state used by the legacy VS ORG flow.
+model GhostExpeditionWantedCar {
+    dbId              Int @id @default(autoincrement())
+    car               Car @relation(fields: [carId], references: [carId])
+    carId             Int
+    bonus             Int @default(0)
+    numOfHostages     Int @default(1)
+    defeatedMeCount   Int @default(1)
+    hostage           Int?
+    ghostExpeditionId Int @default(1)
+    area              Int @default(0)
+    locked            Boolean @default(false)
+    lockTime          Int @default(0)
+    challengerCarId   Int?
 }

@@ -17,9 +17,21 @@ this repo is based on the original repo (https://github.com/ProjectAsakura/Baysh
  - Online Champion Match (OCM)
  - Car Livery , Decal
  - Maxi Coin
+ 
  ## What is not working (Some parts must wait to be fixed in the future by Shiroi Kitsu.)
  - Ghost Trophies
  - VS Other Region Ghost (VSORG)
+
+  ## Update 3.0 Add Freture
+  - Return Stamp Freture
+  - Side Sticker Unlock Add in Config.example.All Dress Up Parts.json
+  - Specail Ghost
+  - In Store Ghost Battle
+  - Roof Sticker Unlock Add in Config.example.All Dress Up Parts.json
+  - Scratch Freture
+  - Shop grade level
+
+
   
 ## Credits
 This software is part of [Project Asakura](https://github.com/ProjectAsakura).

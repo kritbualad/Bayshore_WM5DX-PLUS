@@ -9,10 +9,14 @@ import * as wm from "../wmmt/wm5.proto";
 
 // Import Util
 import * as common from "./util/common";
+import { getGhostExpeditionEvent } from "./util/ghost_expedition_config";
 
 // Import Config
 import { Config } from "../config";
+import { FULL_TUNE_TICKET_CATEGORY } from "./users";
 
+
+const UNLIMITED_SCREENSHOT_COUNT = 999999;
 
 export default class CarModule extends Module {
     register(app: Application): void {
@@ -36,6 +40,63 @@ export default class CarModule extends Module {
 				}
 			});
 
+			// Backfill configured dress-up items for cars created before the
+			// large catalog grant was enabled. This is idempotent and only adds
+			// missing category/item pairs, so it does not require deleting cars or
+			// resetting the player's database.
+			if (car && Config.getConfig().gameOptions.unlockAllDressUpParts === 1) {
+				const configuredItems = Config.getConfig().gameOptions.dressUpItemIds || {};
+				for (const [categoryKey, rawIds] of Object.entries(configuredItems)) {
+					const category = Number(categoryKey);
+					const itemIds = Array.from(new Set((rawIds || [])
+						.filter((itemId): itemId is number => Number.isInteger(itemId) && itemId > 0)));
+					if (!Number.isInteger(category) || itemIds.length === 0) continue;
+					const existing = await prisma.carItem.findMany({
+						where: { carId: car.carId, category },
+						select: { itemId: true }
+					});
+					const owned = new Set(existing.map(item => item.itemId));
+					for (const itemId of itemIds) {
+						if (!owned.has(itemId)) {
+							await prisma.carItem.create({
+								data: { carId: car.carId, category, itemId, amount: 1 }
+							});
+						}
+					}
+				}
+				car = await prisma.car.findFirst({
+					where: { carId: body.carId },
+					include: { setting: true, ownedItems: true, gtWing: true, lastPlayedPlace: true }
+				});
+			}
+
+			// Photographing Mode is unlimited. Older databases may contain a finite
+			// screenshot count, which made the client eventually disable capture.
+			if (car && car.screenshotCount !== UNLIMITED_SCREENSHOT_COUNT) {
+				await prisma.car.update({
+					where: { carId: car.carId },
+					data: { screenshotCount: UNLIMITED_SCREENSHOT_COUNT }
+				});
+				car.screenshotCount = UNLIMITED_SCREENSHOT_COUNT;
+			}
+
+			// WM5 uses this field to decide whether the VS ORG entry is
+			// available for the loaded car. Explicitly send the enum rather
+			// than relying on protobuf's omitted-field default.
+			const now = Math.floor(Date.now() / 1000);
+			const expedition = await getGhostExpeditionEvent(0, now);
+			let ghostExpeditionState = wm.wm5.protobuf.GhostExpeditionParticipantState.EXPEDITION_NOT_PARTICIPATED;
+			if (expedition && car) {
+				const participant = await prisma.ghostExpeditionParticipant.findFirst({
+					where: { ghostExpeditionId: expedition.ghostExpeditionId, carId: car.carId },
+				});
+				if (participant) {
+					ghostExpeditionState = participant.localScore !== 0
+						? wm.wm5.protobuf.GhostExpeditionParticipantState.EXPEDITION_RESULT_CONFIRMED
+						: wm.wm5.protobuf.GhostExpeditionParticipantState.EXPEDITION_PARTICIPATED;
+				}
+			}
+
 			// Convert the database lose bits to a Long
 			let longLoseBits = Long.fromString(car!.stLoseBits.toString());
 
@@ -51,6 +112,7 @@ export default class CarModule extends Module {
 					stLoseBits: longLoseBits,
 					ownedItems: car!.ownedItems,
 					announceEventModePrize: false,
+					ghostExpeditionState,
 				};
 
             // Generate the load car response message
@@ -67,8 +129,12 @@ export default class CarModule extends Module {
 			// Get the request body for the create car request
 			let body = wm.wm5.protobuf.CreateCarRequest.decode(req.body);
 			
-			// Trim Mojibake
-			body.cardChipId = body.cardChipId.replace('0000', '');
+			// Trim Mojibake (see common.sanitizeCardChipId for why this is
+			// done this way and not with a literal string match - it must
+			// match the exact same normalization used in users.ts or the
+			// same physical card can end up looking like two different
+			// users/cars between requests)
+			body.cardChipId = common.sanitizeCardChipId(body.cardChipId);
 
 			// Get the current date/time (unix epoch)
 			let date = Math.floor(new Date().getTime() / 1000)
@@ -112,21 +178,46 @@ export default class CarModule extends Module {
 				data: {}
 			})
 
-			// Sets if full tune is used or not
-			// let fullyTuned = false;
-
+			// Determine car tune level.
+			//
 			// 0: Stock Tune
-			// 1: Basic Tune (600 HP)
-			// 2: Fully Tuned (830 HP)
-			let tune = 2;
+			// 1: Basic Tune (600 HP) - granted via the "Discarded Card" bonus
+			// 2: Fully Tuned (830 HP) - granted via giftCarsFullyTuned config,
+			//    or by consuming one of the user's Full-Tune Tickets
+			//
+			// FIX: the old code ignored `body.method` (CarCreationMethod) - the
+			// field the game client actually uses to say *why* this car is
+			// being created (CAR_NEW / CAR_HP600 / CAR_COUPON / etc.) - and
+			// instead guessed the intended tune from `body.car.tunePower == 16`,
+			// while defaulting to Fully Tuned for everything else. In practice
+			// this meant every new car ended up Fully Tuned regardless of the
+			// giftCarsFullyTuned config or whether the user actually had any
+			// Full-Tune Tickets, and the "Discarded Card" 600HP path was never
+			// reliably distinguished either.
+			let tune = 0;
+			let tuneOpts = Config.getConfig().gameOptions;
+			let consumedFullTuneTicket = false;
 
-			
-			// User item not used, but car has 600 HP by default
-			if (body.car && 
-				(body.car.tunePower == 16) && (body.car.tuneHandling == 16))
-			{
-				// Car is basic tuned
+			if (body.method === wm.wm5.protobuf.CarCreationMethod.CAR_HP600) {
+				// Player used their "Discarded Card" bonus - 600 HP starting car.
 				tune = 1;
+			} else if (tuneOpts.giftCarsFullyTuned === 1) {
+				// Server-wide policy: every new car is Fully Tuned.
+				tune = 2;
+			} else {
+				// Otherwise, only Fully Tune if the user has a Full-Tune Ticket
+				// available, and consume exactly one.
+				let ticket = await prisma.userItem.findFirst({
+					where: { userId: user.id, category: FULL_TUNE_TICKET_CATEGORY }
+				});
+
+				if (ticket) {
+					tune = 2;
+					consumedFullTuneTicket = true;
+					await prisma.userItem.delete({ where: { userItemId: ticket.userItemId } });
+					console.log(`Consumed 1 Full-Tune Ticket for user ${user.id} (car ${body.car.name})`);
+				}
+				// else: tune stays 0 (Stock) - no ticket, no blanket policy.
 			}
 
 			// Randomize regionId
@@ -178,6 +269,7 @@ export default class CarModule extends Module {
 
 					shopPoint : 0,
 					shopGrade : 1,
+					screenshotCount: UNLIMITED_SCREENSHOT_COUNT,
 			};
 			
 			// Additional car values (for basic / full tune)
@@ -255,17 +347,39 @@ export default class CarModule extends Module {
 			// =====================================================
 			// Grant rewards on new car registration
 			// =====================================================
-			const opts = Config.getConfig().gameOptions;
-			
-			const grantItems = async (category: number, count: number | undefined) => {
-				if (count && count > 0) {
-					console.log(`Granting ${count} items for category ${category} to car ${car.carId}`);
-					for (let i = 1; i <= count; i++) {
-						await prisma.carItem.create({
-							data: {
-								carId: car.carId,
-								category: category,
-								itemId: i,
+				const opts = Config.getConfig().gameOptions;
+				const dressUpLimits = opts.dressUpItemLimits || {};
+				const unlockAllDressUpParts = opts.unlockAllDressUpParts === 1;
+
+				// When enabled, the explicit per-category limits are used instead of
+				// the individual grant* options. This is intended for large catalogs
+				// such as side stickers and stamps that span many terminal pages.
+				const configuredCount = (category: number, count: number | undefined) => {
+					if (unlockAllDressUpParts && dressUpLimits[String(category)] !== undefined) {
+						return Number(dressUpLimits[String(category)]);
+					}
+					return count;
+				};
+				const maxCount = (...counts: Array<number | undefined>) => {
+					const valid = counts.filter((value): value is number => value !== undefined && Number.isFinite(Number(value)));
+					return valid.length > 0 ? Math.max(...valid) : undefined;
+				};
+
+				const grantItems = async (category: number, count: number | undefined) => {
+					const safeCount = Number.isFinite(count) ? Math.floor(Number(count)) : 0;
+					const explicitIds = opts.dressUpItemIds?.[String(category)]
+						?.filter((itemId) => Number.isInteger(itemId) && itemId > 0);
+					const itemIds = explicitIds && explicitIds.length > 0
+						? Array.from(new Set(explicitIds))
+						: Array.from({ length: safeCount }, (_, index) => index + 1);
+					if (itemIds.length > 0) {
+						console.log(`Granting ${itemIds.length} items for category ${category} to car ${car.carId}`);
+						for (let itemId of itemIds) {
+							await prisma.carItem.create({
+								data: {
+									carId: car.carId,
+									category: category,
+									itemId,
 								amount: 1
 							}
 						});
@@ -273,25 +387,36 @@ export default class CarModule extends Module {
 				}
 			};
 
-			// Mapping config keys to categories
-			await grantItems(15, opts.grantMeterToNewcar); // Meter
-			await grantItems(11, opts.grantNameplateToNewcar); // Nameplate
-			await grantItems(1, opts.grantCustomcolorTonewCar); // Custom Color
-			await grantItems(2, opts.grantAerofullsetTonewCar); // Aero Full Set
-			await grantItems(3, opts.grantAeroTonewCar); // Aero
-			await grantItems(4, opts.grantBonnetTonewCar); // Bonnet
-			await grantItems(5, opts.grantWingTonewCar); // Wing
-			await grantItems(6, opts.grantWheelTonewCar); // Wheel
-			await grantItems(7, opts.grantMirrorTonewCar); // Mirror
-			await grantItems(8, opts.grantNeonTonewCar); // Neon
-			await grantItems(9, opts.grantTrunkTonewCar); // Trunk
-			await grantItems(10, opts.grantNumberplateTonewCar); // Numberplate
-			await grantItems(12, opts.grantGTWingTonewCar); // GT Wing
-			await grantItems(13, opts.grantAuraVSTonewCar); // Aura VS
-			await grantItems(14, opts.grantWindowsDecorationTonewCar); // Windows Decoration
-			await grantItems(16, opts.grantRivalMarkerTonewCar); // Rival Marker
-			await grantItems(17, opts.grantStampTonewCar); // Stamp
-			await grantItems(18, opts.grantBGMTonewCar); // BGM
+				// Native wm5 ItemCategory mapping. Do not use the old sequential
+				// aliases as category numbers: e.g. Side Sticker is 23 and Stamp is 27.
+				await grantItems(1, configuredCount(1, opts.grantCustomcolorTonewCar)); // Custom Color
+				await grantItems(2, configuredCount(2, maxCount(opts.grantWheelTonewCar, opts.grantWheelToNewCar))); // Wheel
+				await grantItems(3, configuredCount(3, maxCount(opts.grantAerofullsetTonewCar, opts.grantAeroTonewCar, opts.grantAeroToNewCar))); // Aero
+				await grantItems(4, configuredCount(4, opts.grantBonnetTonewCar)); // Bonnet
+				await grantItems(5, configuredCount(5, opts.grantWingTonewCar)); // Wing
+				await grantItems(6, configuredCount(6, opts.grantMirrorTonewCar)); // Mirror
+				await grantItems(7, configuredCount(7, opts.grantStickerToNewCar)); // Sticker
+				await grantItems(8, configuredCount(8, opts.grantNeonTonewCar)); // Neon
+				await grantItems(9, configuredCount(9, opts.grantTrunkTonewCar)); // Trunk
+				await grantItems(10, configuredCount(10, opts.grantNumberplateTonewCar)); // Number Plate
+				await grantItems(11, configuredCount(11, opts.grantSpecialStickerToNewCar)); // Special Sticker
+				await grantItems(12, configuredCount(12, opts.grantGTWingTonewCar)); // GT Wing
+				await grantItems(13, configuredCount(13, opts.grantMiniStickerToNewCar)); // Mini Sticker
+				await grantItems(14, configuredCount(14, maxCount(opts.grantAuraVSTonewCar, opts.grantAuraMotifToNewCar))); // Aura Motif
+				await grantItems(15, configuredCount(15, opts.grantMeterToNewcar)); // Meter
+				await grantItems(16, configuredCount(16, opts.grantBGMTonewCar)); // BGM
+				await grantItems(17, configuredCount(17, maxCount(opts.grantNameplateToNewcar, opts.grantNamePlateToNewCar))); // Name Plate
+				await grantItems(18, configuredCount(18, opts.grantNameFrameToNewCar)); // Name Frame
+				await grantItems(19, configuredCount(19, opts.grantNumberToNewCar)); // Number
+				await grantItems(20, configuredCount(20, opts.grantCharEffectToNewCar)); // Character Effect
+				await grantItems(21, configuredCount(21, opts.grantMotionEffectToNewCar)); // Motion Effect
+				await grantItems(22, configuredCount(22, opts.grantBgmTrackToNewCar)); // BGM Track
+				await grantItems(23, configuredCount(23, opts.grantSideStickerToNewCar)); // Side Sticker
+				await grantItems(24, configuredCount(24, opts.grantRoofStickerToNewCar)); // Roof Sticker
+				await grantItems(25, configuredCount(25, maxCount(opts.grantWindowsDecorationTonewCar, opts.grantTeamDecorationToNewCar))); // Team Decoration
+				await grantItems(26, configuredCount(26, maxCount(opts.grantRivalMarkerTonewCar, opts.grantRivalMarkerToNewCar))); // Rival Marker
+				await grantItems(27, configuredCount(27, maxCount(opts.grantStampTonewCar, opts.grantStampToNewCar))); // Stamp
+				await grantItems(28, configuredCount(28, opts.grantTerminalBackgroundToNewCar)); // Terminal Background
 
 			// Also support createCarRewards if present
 			if (opts.createCarRewards && opts.createCarRewards.length > 0) {
@@ -372,9 +497,11 @@ export default class CarModule extends Module {
     				specialStickerColor: common.sanitizeInput(cars.specialStickerColor),
 					aura: common.sanitizeInput(cars.aura),
 					auraMotif: common.sanitizeInput(cars.auraMotif),
-					lastPlayedAt: date,
-					teamSticker: cars.teamSticker,
-				}
+						lastPlayedAt: date,
+						teamSticker: cars.teamSticker,
+						...((cars as any).rgStamp !== undefined && (cars as any).rgStamp !== null
+							? { rgStamp: (cars as any).rgStamp } : {}),
+					}
 
 				// Update the car info
 				await prisma.car.update({
@@ -408,6 +535,20 @@ export default class CarModule extends Module {
 					nameplateFrameColor: body.setting?.nameplateFrameColor || 0
 				}
 			});
+
+			// FIX: "Discarded Card" (hp600Count) persistence. The client
+			// reports its current hp600Count value on this request (and on
+			// save_game_result), but the old code never wrote it anywhere - it
+			// only ever echoed back whatever was already in the DB (always 0
+			// for new users), so the Discarded Card feature could never
+			// actually progress. hp600Count lives on User, not Car, so update
+			// it via the car's owning user.
+			if (car && body.hp600Count !== undefined && body.hp600Count !== null) {
+				await prisma.user.update({
+					where: { id: car.userId },
+					data: { hp600Count: body.hp600Count }
+				});
+			}
 
 			// Get car item (custom color or discarded card)
 			if(body.earnedItems.length !== 0)
